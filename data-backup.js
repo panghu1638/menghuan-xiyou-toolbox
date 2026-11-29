@@ -35,6 +35,138 @@
   ];
   const stringFields = ["serverName", "goldPriceUnit"];
 
+  function isPlainObject(value) {
+    return Boolean(value) && typeof value === "object" && !Array.isArray(value);
+  }
+
+  function optionalNumber(value) {
+    return value === undefined || value === null ||
+      (typeof value === "number" && Number.isFinite(value) && value >= 0);
+  }
+
+  function optionalText(value) {
+    return value === undefined || value === null || typeof value === "string";
+  }
+
+  function nestedRecordArray(fields) {
+    const validateElement = recordValidator(fields);
+    return function (value, path, fail) {
+      if (value === undefined || value === null) return true;
+      if (!Array.isArray(value)) return false;
+      value.forEach(function (element, index) {
+        validateElement(element, path + "[" + index + "]", fail);
+      });
+      return true;
+    };
+  }
+
+  function recordValidator(optionalFields) {
+    return function (record, path, fail) {
+      if (!isPlainObject(record)) fail(path + " 必须是对象");
+      Object.keys(optionalFields || {}).forEach(function (field) {
+        const validator = optionalFields[field];
+        const value = record[field];
+        if (validator(value, path + "." + field, fail)) return;
+        fail(path + "." + field + " 类型不对");
+      });
+    };
+  }
+
+  const priceRecordValidator = recordValidator({
+    name: optionalText,
+    unitPrice: optionalNumber,
+  });
+  const opportunityValidator = recordValidator(
+    {
+      skillPlan: optionalText,
+      salePrice: optionalNumber,
+      extraCostRmb: optionalNumber,
+      recipe: nestedRecordArray({ quantity: optionalNumber }),
+    },
+  );
+  const historyRecordValidator = recordValidator({
+    date: optionalText,
+    item: optionalText,
+    unitPrice: optionalNumber,
+  });
+  const floorRecordValidator = recordValidator(
+    {
+      name: optionalText,
+      price: optionalNumber,
+      saleTimes: optionalText,
+      deliveryTimes: optionalText,
+    },
+  );
+  const equipmentRecordValidator = recordValidator({
+    category: optionalText,
+    damage: optionalNumber,
+    stallPriceWan: optionalNumber,
+    treasurePriceRmb: optionalNumber,
+  });
+  const eyeRecordValidator = recordValidator({
+    level: optionalNumber,
+    type: optionalText,
+    power: optionalNumber,
+    price: optionalNumber,
+  });
+  const craftRecordValidator = recordValidator({
+    category: optionalText,
+    level: optionalNumber,
+    priceWan: optionalNumber,
+  });
+  const petRecordValidator = recordValidator(
+    {
+      name: optionalText,
+      wildPriceWan: optionalNumber,
+      skillTiers: nestedRecordArray({
+        skillCount: optionalNumber,
+        growth: optionalNumber,
+        gameCoinPriceWan: optionalNumber,
+        treasurePriceRmb: optionalNumber,
+      }),
+    },
+  );
+  const optionalBoolean = function (value) {
+    return value === undefined || typeof value === "boolean";
+  };
+  const deliveryRecordValidator = recordValidator({
+    character: optionalText,
+    category: optionalText,
+    damage: optionalNumber,
+    attributes: optionalText,
+    deliveryTime: optionalText,
+    attemptDate: optionalText,
+    embryoCombo: optionalText,
+    result: optionalText,
+    resultType: optionalText,
+    skillCount: optionalNumber,
+    success: optionalBoolean,
+    fullSkills: optionalBoolean,
+    shichen: optionalText,
+  });
+
+  const arrayFieldValidators = {
+    materials: priceRecordValidator,
+    opportunities: opportunityValidator,
+    goldPriceHistory: historyRecordValidator,
+    stallPriceHistory: historyRecordValidator,
+    stallPriceDrafts: recordValidator({ item: optionalText, unitPrice: optionalNumber }),
+    floorRecords: floorRecordValidator,
+    petEquipmentDeliveryRecords: deliveryRecordValidator,
+    fusionDeliveryRecords: deliveryRecordValidator,
+    fusionComboRecords: recordValidator({
+      stage: optionalText,
+      main: optionalText,
+      sub: optionalText,
+      target: optionalText,
+    }),
+    equipmentRecords: equipmentRecordValidator,
+    eyePriceRecords: eyeRecordValidator,
+    yuanxiaoRecords: recordValidator({ name: optionalText, priceWan: optionalNumber }),
+    craftPriceRecords: craftRecordValidator,
+    petMarketRecords: petRecordValidator,
+  };
+
   function validateBackup(value) {
     if (!value || typeof value !== "object" || Array.isArray(value)) {
       throw new Error("备份文件格式不对");
@@ -50,6 +182,16 @@
       if (value[field] !== undefined && !Array.isArray(value[field])) {
         throw new Error(`备份文件格式不对：${field} 必须是数组`);
       }
+    });
+    arrayFields.forEach(function (field) {
+      if (!Array.isArray(value[field])) return;
+      const validateRecord = arrayFieldValidators[field];
+      value[field].forEach(function (record, index) {
+        const path = `${field}[${index}]`;
+        validateRecord(record, path, function (message) {
+          throw new Error("备份文件格式不对：" + message);
+        });
+      });
     });
     objectFields.forEach(function (field) {
       if (

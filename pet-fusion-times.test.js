@@ -38,7 +38,7 @@ test("新增炼妖记录沿用最近角色", () => {
       shichen: "",
     },
   );
-  assert.deepEqual(times.createEmptyRecord([], ""), {
+  assert.deepEqual(times.createEmptyRecord([], "", new Date(2026, 10, 22)), {
     character: "",
     attemptDate: "2026-11-22",
     embryoCombo: "",

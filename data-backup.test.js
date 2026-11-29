@@ -34,6 +34,17 @@ test("备份校验接受旧备份并补齐当前版本", () => {
   assert.equal(imported.craftEnhanceStonePriceWan, 1.2);
 });
 
+test("备份校验允许记录缺失字段，交给迁移逻辑补齐", () => {
+  const imported = backup.validateBackup({
+    opportunities: [{}],
+    materials: [{}],
+    floorRecords: [{}],
+    petMarketRecords: [{}],
+  });
+  assert.deepEqual(imported.opportunities, [{}]);
+  assert.deepEqual(imported.materials, [{}]);
+});
+
 test("备份校验拒绝错误类型和未知版本", () => {
   assert.throws(() => backup.validateBackup(null), /备份文件格式不对/);
   assert.throws(() => backup.validateBackup([]), /备份文件格式不对/);
@@ -70,5 +81,55 @@ test("备份校验拒绝非法数值和文本字段", () => {
   assert.throws(
     () => backup.validateBackup({ opportunities: [], lingShiDecompose: [] }),
     /lingShiDecompose/,
+  );
+});
+
+test("备份校验拒绝数组内结构错误的记录", () => {
+  assert.throws(
+    () => backup.validateBackup({
+      opportunities: [],
+      materials: [{ name: "超级金柳露", unitPrice: "abc" }],
+    }),
+    /materials\[0\]/,
+  );
+  assert.throws(
+    () => backup.validateBackup({
+      opportunities: [{ id: 1, name: "谛听", recipe: [null] }],
+    }),
+    /opportunities\[0\]\.recipe\[0\]/,
+  );
+  assert.throws(
+    () => backup.validateBackup({
+      opportunities: [null],
+    }),
+    /opportunities\[0\]/,
+  );
+  assert.throws(
+    () => backup.validateBackup({
+      opportunities: [],
+      floorRecords: [{ name: "地板", price: -1 }],
+    }),
+    /floorRecords\[0\]/,
+  );
+  assert.throws(
+    () => backup.validateBackup({
+      opportunities: [],
+      petMarketRecords: [{ name: "谛听", skillTiers: [null] }],
+    }),
+    /petMarketRecords\[0\]\.skillTiers\[0\]/,
+  );
+  assert.throws(
+    () => backup.validateBackup({
+      opportunities: [],
+      fusionDeliveryRecords: [{ character: "大号", success: "yes" }],
+    }),
+    /fusionDeliveryRecords\[0\]\.success/,
+  );
+  assert.throws(
+    () => backup.validateBackup({
+      opportunities: [],
+      fusionComboRecords: [{ stage: "early", main: 123 }],
+    }),
+    /fusionComboRecords\[0\]\.main/,
   );
 });

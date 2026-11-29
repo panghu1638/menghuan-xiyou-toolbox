@@ -72,6 +72,17 @@
   };
 
   var state = loadState();
+  if (state === null) {
+    var resetCorruptedData = window.confirm(
+      "本地数据加载失败，原始数据仍保留在浏览器中（可在控制台查看错误）。\n\n" +
+      "点「确定」将清空并恢复默认数据；点「取消」则保留原始数据，不做任何修改。",
+    );
+    if (!resetCorruptedData) {
+      throw new Error("本地数据加载失败，已按用户选择保留原始数据。");
+    }
+    state = structuredClone(defaultState);
+    opportunitySeq = state.opportunities.length + 1;
+  }
   state.floorRecords = XYQFloorMarket.migrateFloorRecordSaleTimes(state.floorRecords);
   saveState();
   var opportunityList = document.getElementById("opportunities");
@@ -367,7 +378,8 @@
           : null;
       return saved;
     } catch (error) {
-      return structuredClone(defaultState);
+      console.error("本地数据加载失败", error);
+      return null;
     }
   }
 
