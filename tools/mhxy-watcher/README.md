@@ -13,7 +13,7 @@
   5. 现金不足、背包满、安全锁或连续失败 3 轮时，自动写入本地暂停锁（`~/.local/share/mhxy-watcher/state.json`）并在 JSON 返回 `pause_task: true`；暂停期间后续调用零登录直接跳过、不烧点卡。
 - **更聪明（外挂账本与动态调度）**：
   - 每次巡检自动写入 `~/.local/share/mhxy-watcher/history.jsonl`；
-  - 自动输出 `price_delta`（较上轮涨跌）、按「每 10 分钟自然降价 ~7,500」精准推算的 `next_interval_min` / `next_check_at`（高价时直接跳至最早到价前 5 分钟、中间免登录省点卡；临近买点切 5~10 分钟紧盯；仍低于上限切 2 分钟连买）与现成中文总结 `report_text`；
+  - 自动输出 `price_delta`（较上轮涨跌）、精准对齐每 10 分钟 `:x0:10` 刷新周期的 `next_refresh_at` / `next_check_at`（按 `ceil(价差 / 7500)` 算最早到价刷新点，仅提前 1 分钟唤醒；启动后自动离线等到 `:x0:05` 才登录，刚好在 `:x0:12` 刷新后第 2 秒进店看最新价，中间零点卡消耗）与现成中文总结 `report_text`；
   - 支持 `stats`、`pause`、`resume`、`status`、`logout` 管理子命令。
 
 ## 编译、同步 Skill 与自测

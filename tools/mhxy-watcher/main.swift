@@ -98,6 +98,8 @@ struct RunOutput: Codable {
     var pause_reason: String?
     var next_interval_min: Int?
     var next_check_at: String?
+    var next_refresh_at: String?
+    var waited_offline_sec: Double?
     var report_text: String
     var cash_before: Int?
     var cash_after: Int?
@@ -437,29 +439,90 @@ func evaluatePauseTask(cash: Int?, unitPrice: Int?, minPrice: Int, maxPrice: Int
     return (false, nil)
 }
 
-func suggestNextIntervalMin(unitPrice: Int?, maxPrice: Int, boughtCount: Int, pauseTask: Bool, ok: Bool, decayPer10Min: Int = 7_500) -> Int? {
-    if pauseTask { return nil }
-    if !ok { return 10 }
-    guard let p = unitPrice else { return 10 }
-    let gap = p - maxPrice
-    // Still <= maxPrice after hitting per-run cap -> come back quickly to keep buying
-    if gap <= 0 { return 2 }
-    // Within 1 decay step (<= 7,500 away) -> check in 5 min to catch the drop
-    if gap <= decayPer10Min { return 5 }
-    // Within 2 decay steps (<= 15,000 away) -> check in 10 min
-    if gap <= decayPer10Min * 2 { return 10 }
-    // Far above threshold: decay ~7,500 per 10 min -> sleep until ~5 min before expected arrival, cap at 240 min
-    let rounds = Int(floor(Double(gap) / Double(max(1, decayPer10Min))))
-    let mins = rounds * 10 - 5
-    return min(240, max(10, mins))
+struct ScheduleSuggestion: Equatable {
+    let intervalMin: Int?
+    let checkAt: String?     // HH:mm (1 min before target :x0:10 refresh)
+    let refreshAt: String?   // HH:mm:ss (exact :x0:10 refresh tick)
 }
 
-func formatFutureClock(minutesFromNow: Int?, now: Date = Date()) -> String? {
-    guard let mins = minutesFromNow else { return nil }
+func nextRefreshTickAfter(_ now: Date) -> Date {
+    var cal = Calendar(identifier: .gregorian)
+    cal.timeZone = TimeZone(identifier: "Asia/Shanghai") ?? .current
+    let comps = cal.dateComponents([.year, .month, .day, .hour, .minute, .second], from: now)
+    let minVal = comps.minute ?? 0
+    let blockMin = (minVal / 10) * 10
+    var baseComps = DateComponents()
+    baseComps.year = comps.year
+    baseComps.month = comps.month
+    baseComps.day = comps.day
+    baseComps.hour = comps.hour
+    baseComps.minute = blockMin
+    baseComps.second = 10
+    let blockTick = cal.date(from: baseComps) ?? now
+    if blockTick > now {
+        return blockTick
+    }
+    return blockTick.addingTimeInterval(600)
+}
+
+/// If currently within (5s, 125s] before the upcoming :x0:10 price refresh, wait offline until :x0:05
+/// so login + opening merchant lands right at :x0:12 (2 seconds after refresh) with zero wasted point-card time!
+func preLoginWaitSeconds(now: Date, alignRefresh: Bool) -> Double {
+    guard alignRefresh else { return 0 }
+    let nextTick = nextRefreshTickAfter(now)
+    let delta = nextTick.timeIntervalSince(now)
+    if delta > 5.0 && delta <= 125.0 {
+        return delta - 5.0
+    }
+    return 0
+}
+
+func formatClockHM(_ date: Date) -> String {
     let f = DateFormatter()
     f.timeZone = TimeZone(identifier: "Asia/Shanghai") ?? .current
     f.dateFormat = "HH:mm"
-    return f.string(from: now.addingTimeInterval(Double(mins) * 60.0))
+    return f.string(from: date)
+}
+
+func formatClockHMS(_ date: Date) -> String {
+    let f = DateFormatter()
+    f.timeZone = TimeZone(identifier: "Asia/Shanghai") ?? .current
+    f.dateFormat = "HH:mm:ss"
+    return f.string(from: date)
+}
+
+func computeScheduleSuggestion(
+    now: Date = Date(),
+    unitPrice: Int?,
+    maxPrice: Int,
+    boughtCount: Int,
+    pauseTask: Bool,
+    ok: Bool,
+    decayPer10Min: Int = 7_500
+) -> ScheduleSuggestion {
+    if pauseTask {
+        return ScheduleSuggestion(intervalMin: nil, checkAt: nil, refreshAt: nil)
+    }
+    if !ok || unitPrice == nil {
+        let wake = now.addingTimeInterval(10 * 60)
+        return ScheduleSuggestion(intervalMin: 10, checkAt: formatClockHM(wake), refreshAt: nil)
+    }
+    let gap = unitPrice! - maxPrice
+    // Still <= maxPrice after hitting per-run cap -> come back in 2 min to continue sweeping
+    if gap <= 0 {
+        let wake = now.addingTimeInterval(2 * 60)
+        return ScheduleSuggestion(intervalMin: 2, checkAt: formatClockHM(wake), refreshAt: nil)
+    }
+    // Price refreshes every 10 min at :x0:10, decaying ~7,500 per tick when idle.
+    // Compute exact refresh tick when price can first reach <= maxPrice, and wake 1 min before it!
+    let ticks = min(24, max(1, Int(ceil(Double(gap) / Double(max(1, decayPer10Min))))))
+    let firstTick = nextRefreshTickAfter(now)
+    let targetRefresh = firstTick.addingTimeInterval(Double(ticks - 1) * 600.0)
+    // Wake 1 minute before target :x0:10 refresh (e.g. 05:10:10 -> 05:09); script will auto-wait offline until :x0:05
+    let rawWake = targetRefresh.addingTimeInterval(-60.0)
+    let wake = rawWake > now.addingTimeInterval(30.0) ? rawWake : targetRefresh
+    let mins = max(1, Int((wake.timeIntervalSince(now) / 60.0).rounded()))
+    return ScheduleSuggestion(intervalMin: mins, checkAt: formatClockHM(wake), refreshAt: formatClockHMS(targetRefresh))
 }
 
 func buildReportText(
@@ -474,8 +537,7 @@ func buildReportText(
     billingStopped: Bool,
     pauseTask: Bool,
     pauseReason: String?,
-    nextIntervalMin: Int?,
-    nextCheckAt: String?,
+    schedule: ScheduleSuggestion,
     error: String?
 ) -> String {
     let billingStr = billingStopped ? "计费已停" : "⚠️未确认停计费（请立刻排查！）"
@@ -508,10 +570,13 @@ func buildReportText(
 
     if pauseTask {
         parts.append("⏸️ 已触发自动暂停：\(pauseReason ?? "请人工检查")")
-    } else if let mins = nextIntervalMin {
-        let atStr = nextCheckAt.map { "（约 \($0)）" } ?? ""
-        let hint = mins >= 20 ? "，中间免登录省点卡" : ""
-        parts.append("建议 \(mins) 分钟后\(atStr)再查\(hint)")
+    } else if let at = schedule.checkAt {
+        if let ref = schedule.refreshAt {
+            let hint = (schedule.intervalMin ?? 0) >= 15 ? "，中间免登录省点卡" : ""
+            parts.append("预计 \(ref) 刷新到价，建议 \(at) 启动（提前 1 分钟离线蹲点\(hint)）")
+        } else if let mins = schedule.intervalMin {
+            parts.append("建议 \(mins) 分钟后（\(at)）再查")
+        }
     }
     return parts.joined(separator: "；")
 }
@@ -788,6 +853,7 @@ func cmdHelp() {
             --auto-buy              开启达标自动购买（默认关闭，只查不买）
             --max-qty <Int>         开启 --auto-buy 时单轮最多购买数量（默认 5，逐个复核单价）
             --character <String>    角色名（默认 专业金牌狗托）
+            --no-align-refresh      禁用「临近 :x0:10 刷新前 2 分钟内离线蹲点至 :x0:05 再登录」
             --force                 忽略本地暂停锁强行跑一轮
             --save-screenshot <Path> 保存商店界面截图
       mhxy-watcher stats [--days 1]
@@ -926,18 +992,20 @@ func cmdLogout() {
     exit(stopped ? 0 : 2)
 }
 
-func cmdRun(minPrice: Int, maxPrice: Int, autoBuy: Bool, maxQty: Int, character: String, force: Bool, saveScreenshot: String?) {
+func cmdRun(minPrice: Int, maxPrice: Int, autoBuy: Bool, maxQty: Int, character: String, alignRefresh: Bool, force: Bool, saveScreenshot: String?) {
     let tAll = Date()
     var timings = Timings()
     var persisted = loadState()
+    var waitedOfflineSec: Double = 0
 
     // Pre-login circuit breaker: if paused locally, exit immediately with zero login & zero point-card burn!
     if persisted.paused && !force {
+        let emptySched = ScheduleSuggestion(intervalMin: nil, checkAt: nil, refreshAt: nil)
         let report = buildReportText(
             ok: true, skippedDueToPause: true, unitPrice: persisted.last_price, priceDelta: nil,
             maxPrice: maxPrice, boughtCount: 0, buyPrices: [], cash: persisted.last_cash,
             billingStopped: true, pauseTask: true, pauseReason: persisted.pause_reason,
-            nextIntervalMin: nil, nextCheckAt: nil, error: nil
+            schedule: emptySched, error: nil
         )
         printJSON(RunOutput(
             ok: true, skipped_due_to_pause: true, item: "神兽涎",
@@ -945,6 +1013,7 @@ func cmdRun(minPrice: Int, maxPrice: Int, autoBuy: Bool, maxQty: Int, character:
             min_price: minPrice, max_price: maxPrice, auto_buy: autoBuy, max_qty: maxQty,
             should_buy: false, bought_count: 0, buy_prices: [], buy_stop_reason: persisted.pause_reason,
             pause_task: true, pause_reason: persisted.pause_reason, next_interval_min: nil, next_check_at: nil,
+            next_refresh_at: nil, waited_offline_sec: 0,
             report_text: report, cash_before: persisted.last_cash, cash_after: persisted.last_cash,
             cash: persisted.last_cash, stock: persisted.last_stock, item_verified: false,
             billing_stopped: true, final_state: "paused_skipped", capture_count: 0,
@@ -979,20 +1048,20 @@ func cmdRun(minPrice: Int, maxPrice: Int, autoBuy: Bool, maxQty: Int, character:
         }
         saveState(persisted)
         let errMsg = "未找到「iPhone镜像」窗口"
-        let nextMin = suggestNextIntervalMin(unitPrice: nil, maxPrice: maxPrice, boughtCount: 0, pauseTask: pauseEval.pause, ok: false)
-        let nextAt = formatFutureClock(minutesFromNow: nextMin)
+        let sched = computeScheduleSuggestion(unitPrice: nil, maxPrice: maxPrice, boughtCount: 0, pauseTask: pauseEval.pause, ok: false)
         let report = buildReportText(
             ok: false, skippedDueToPause: false, unitPrice: nil, priceDelta: nil,
             maxPrice: maxPrice, boughtCount: 0, buyPrices: [], cash: persisted.last_cash,
             billingStopped: true, pauseTask: pauseEval.pause, pauseReason: pauseEval.reason,
-            nextIntervalMin: nextMin, nextCheckAt: nextAt, error: errMsg
+            schedule: sched, error: errMsg
         )
         appendHistory(HistoryRecord(ts: isoNow(), ok: false, unit_price: nil, cash: persisted.last_cash, stock: nil, bought_count: 0, buy_prices: [], pause_task: pauseEval.pause, pause_reason: pauseEval.reason, error: errMsg, elapsed_sec: round2(Date().timeIntervalSince(tAll))))
         printJSON(RunOutput(
             ok: false, skipped_due_to_pause: false, item: "神兽涎", unit_price: nil, price_delta: nil, total_price: nil,
             min_price: minPrice, max_price: maxPrice, auto_buy: autoBuy, max_qty: maxQty,
             should_buy: false, bought_count: 0, buy_prices: [], buy_stop_reason: nil,
-            pause_task: pauseEval.pause, pause_reason: pauseEval.reason, next_interval_min: nextMin, next_check_at: nextAt,
+            pause_task: pauseEval.pause, pause_reason: pauseEval.reason, next_interval_min: sched.intervalMin, next_check_at: sched.checkAt,
+            next_refresh_at: sched.refreshAt, waited_offline_sec: 0,
             report_text: report, cash_before: nil, cash_after: nil, cash: persisted.last_cash, stock: nil,
             item_verified: false, billing_stopped: true, final_state: "unknown",
             capture_count: gCaptureCount, elapsed_sec: round2(Date().timeIntervalSince(tAll)),
@@ -1004,8 +1073,7 @@ func cmdRun(minPrice: Int, maxPrice: Int, autoBuy: Bool, maxQty: Int, character:
     activateMirroringApp()
 
     do {
-        // Step 1: Login
-        let tLogin = Date()
+        // Step 1: Check current state FIRST; if offline and within 2 min before :x0:10 refresh, wait offline until :x0:05!
         var items = try captureAndOCR(win)
         var state = detectState(items)
 
@@ -1015,6 +1083,18 @@ func cmdRun(minPrice: Int, maxPrice: Int, autoBuy: Bool, maxQty: Int, character:
             items = try captureAndOCR(win)
             state = detectState(items)
         }
+
+        if state == .charSelect || state == .enterGate {
+            let waitSec = preLoginWaitSeconds(now: Date(), alignRefresh: alignRefresh)
+            if waitSec > 0.5 {
+                logErr(String(format: "offline align: waiting %.1fs until :x0:05 before login (zero point-card burn)", waitSec))
+                sleepSec(waitSec)
+                waitedOfflineSec = round2(waitSec)
+                activateMirroringApp()
+            }
+        }
+
+        let tLogin = Date()
 
         if state == .charSelect {
             let charBox = findBox(items, containing: character)
@@ -1288,13 +1368,12 @@ func cmdRun(minPrice: Int, maxPrice: Int, autoBuy: Bool, maxQty: Int, character:
     saveState(persisted)
 
     let elapsed = round2(Date().timeIntervalSince(tAll))
-    let nextMin = suggestNextIntervalMin(unitPrice: unitPrice, maxPrice: maxPrice, boughtCount: boughtCount, pauseTask: pauseEval.pause, ok: ok)
-    let nextAt = formatFutureClock(minutesFromNow: nextMin)
+    let sched = computeScheduleSuggestion(unitPrice: unitPrice, maxPrice: maxPrice, boughtCount: boughtCount, pauseTask: pauseEval.pause, ok: ok)
     let report = buildReportText(
         ok: ok, skippedDueToPause: false, unitPrice: unitPrice, priceDelta: priceDelta,
         maxPrice: maxPrice, boughtCount: boughtCount, buyPrices: buyPrices, cash: finalCash,
         billingStopped: billingStopped, pauseTask: pauseEval.pause, pauseReason: pauseEval.reason,
-        nextIntervalMin: nextMin, nextCheckAt: nextAt, error: runError
+        schedule: sched, error: runError
     )
 
     appendHistory(HistoryRecord(
@@ -1320,8 +1399,10 @@ func cmdRun(minPrice: Int, maxPrice: Int, autoBuy: Bool, maxQty: Int, character:
         buy_stop_reason: buyStopReason,
         pause_task: pauseEval.pause,
         pause_reason: pauseEval.reason,
-        next_interval_min: nextMin,
-        next_check_at: nextAt,
+        next_interval_min: sched.intervalMin,
+        next_check_at: sched.checkAt,
+        next_refresh_at: sched.refreshAt,
+        waited_offline_sec: waitedOfflineSec,
         report_text: report,
         cash_before: cashBefore,
         cash_after: cashAfter,
@@ -1431,12 +1512,35 @@ func runSelfTest() {
     assertEq(evaluatePauseTask(cash: 29_388_731, unitPrice: 1_500_000, minPrice: 1_500_000, maxPrice: 1_510_000, blocker: "道具栏已满，已停止购买").pause, true, "pause_bag_full")
     assertEq(evaluatePauseTask(cash: 29_388_731, unitPrice: nil, minPrice: 1_500_000, maxPrice: 1_510_000, blocker: nil, consecutiveErrors: 3).pause, true, "pause_3_errors")
 
-    assertEq(suggestNextIntervalMin(unitPrice: 1_505_000, maxPrice: 1_510_000, boughtCount: 5, pauseTask: false, ok: true), 2, "interval_still_below_max")
-    assertEq(suggestNextIntervalMin(unitPrice: 1_516_000, maxPrice: 1_510_000, boughtCount: 0, pauseTask: false, ok: true), 5, "interval_within_1_decay")
-    assertEq(suggestNextIntervalMin(unitPrice: 1_522_000, maxPrice: 1_510_000, boughtCount: 0, pauseTask: false, ok: true), 10, "interval_within_2_decay")
-    assertEq(suggestNextIntervalMin(unitPrice: 1_598_700, maxPrice: 1_510_000, boughtCount: 0, pauseTask: false, ok: true), 105, "interval_decay_1598700")
-    assertEq(suggestNextIntervalMin(unitPrice: 1_611_750, maxPrice: 1_510_000, boughtCount: 0, pauseTask: false, ok: true), 125, "interval_decay_1611750")
-    assertEq(suggestNextIntervalMin(unitPrice: 1_505_000, maxPrice: 1_510_000, boughtCount: 0, pauseTask: true, ok: true), nil, "interval_paused")
+    // 5. Exact :x0:10 refresh tick & 1-min-early offline sniper alignment
+    let iso = ISO8601DateFormatter()
+    let d0232 = iso.date(from: "2026-12-05T02:32:00+08:00")!
+    let s1 = computeScheduleSuggestion(now: d0232, unitPrice: 1_598_700, maxPrice: 1_510_000, boughtCount: 0, pauseTask: false, ok: true)
+    assertEq(s1.refreshAt, "04:30:10", "sched_1598700_refresh_043010")
+    assertEq(s1.checkAt, "04:29", "sched_1598700_wake_0429")
+
+    let d0253 = iso.date(from: "2026-12-05T02:53:47+08:00")!
+    let s2 = computeScheduleSuggestion(now: d0253, unitPrice: 1_611_750, maxPrice: 1_510_000, boughtCount: 0, pauseTask: false, ok: true)
+    assertEq(s2.refreshAt, "05:10:10", "sched_1611750_refresh_051010")
+    assertEq(s2.checkAt, "05:09", "sched_1611750_wake_0509")
+
+    let d051025 = iso.date(from: "2026-12-05T05:10:25+08:00")!
+    let s3 = computeScheduleSuggestion(now: d051025, unitPrice: 1_515_000, maxPrice: 1_510_000, boughtCount: 0, pauseTask: false, ok: true)
+    assertEq(s3.refreshAt, "05:20:10", "sched_1515000_refresh_052010")
+    assertEq(s3.checkAt, "05:19", "sched_1515000_wake_0519")
+
+    let s4 = computeScheduleSuggestion(now: d051025, unitPrice: 1_505_000, maxPrice: 1_510_000, boughtCount: 5, pauseTask: false, ok: true)
+    assertEq(s4.intervalMin, 2, "sched_still_below_max_2min")
+
+    let s5 = computeScheduleSuggestion(now: d051025, unitPrice: 1_505_000, maxPrice: 1_510_000, boughtCount: 0, pauseTask: true, ok: true)
+    assertEq(s5.intervalMin, nil, "sched_paused_nil")
+
+    let d050905 = iso.date(from: "2026-12-05T05:09:05+08:00")!
+    assertEq(Int(preLoginWaitSeconds(now: d050905, alignRefresh: true).rounded()), 60, "prelogin_wait_050905_60s")
+    let d051007 = iso.date(from: "2026-12-05T05:10:07+08:00")!
+    assertEq(Int(preLoginWaitSeconds(now: d051007, alignRefresh: true).rounded()), 0, "prelogin_wait_051007_0s")
+    let d030400 = iso.date(from: "2026-12-05T03:04:00+08:00")!
+    assertEq(Int(preLoginWaitSeconds(now: d030400, alignRefresh: true).rounded()), 0, "prelogin_wait_030400_0s")
 
     struct TestOut: Codable { let ok: Bool; let passed: Int; let failed: Int }
     printJSON(TestOut(ok: failed == 0, passed: passed, failed: failed))
@@ -1476,6 +1580,7 @@ case "run":
     var autoBuy = false
     var maxQty = 5
     var character = "专业金牌狗托"
+    var alignRefresh = true
     var force = false
     var saveScreenshot: String? = nil
     var i = 2
@@ -1491,6 +1596,8 @@ case "run":
             if i + 1 < args.count, let v = Int(args[i + 1]) { maxQty = max(1, min(50, v)); i += 1 }
         case "--character":
             if i + 1 < args.count { character = args[i + 1]; i += 1 }
+        case "--no-align-refresh":
+            alignRefresh = false
         case "--force":
             force = true
         case "--save-screenshot":
@@ -1500,7 +1607,7 @@ case "run":
         }
         i += 1
     }
-    cmdRun(minPrice: minPrice, maxPrice: maxPrice, autoBuy: autoBuy, maxQty: maxQty, character: character, force: force, saveScreenshot: saveScreenshot)
+    cmdRun(minPrice: minPrice, maxPrice: maxPrice, autoBuy: autoBuy, maxQty: maxQty, character: character, alignRefresh: alignRefresh, force: force, saveScreenshot: saveScreenshot)
 default:
     cmdHelp()
 }
