@@ -291,12 +291,12 @@ func evaluateBuyGuard(
     return BuyGuardResult(allowed: true, reason: "ok")
 }
 
-func evaluatePauseTask(cash: Int?, unitPrice: Int?, maxPrice: Int, blocker: String?) -> (pause: Bool, reason: String?) {
+func evaluatePauseTask(cash: Int?, unitPrice: Int?, minPrice: Int, maxPrice: Int, blocker: String?) -> (pause: Bool, reason: String?) {
     if let blk = blocker {
         return (true, "\(blk)，请暂停任务")
     }
     if let c = cash {
-        let needed = min(unitPrice ?? maxPrice, maxPrice)
+        let needed = max(minPrice, min(unitPrice ?? maxPrice, maxPrice))
         if c < needed {
             return (true, "剩余现金 \(c) 不足以购买 1 个（门槛 \(needed)），请暂停任务并补充银两")
         }
@@ -575,7 +575,7 @@ func cmdHelp() {
           执行完整一轮：登录 → 宝石商人 → 查神兽涎单价与现金 → (可选)达标逐个购买 → 一气呵成退出并确认停计费。
           选项:
             --max-price <Int>       最高买入单价阈值（默认 1510000）
-            --min-price <Int>       最低安全单价下限（默认 1200000，防 OCR 漏位误买）
+            --min-price <Int>       最低安全单价下限（默认 1500000，神兽涎底价防 OCR 误读）
             --auto-buy              开启达标自动购买（默认关闭，只查不买）
             --max-qty <Int>         开启 --auto-buy 时单轮最多购买数量（默认 5，逐个复核单价）
             --character <String>    角色名（默认 专业金牌狗托）
@@ -915,7 +915,7 @@ func cmdRun(minPrice: Int, maxPrice: Int, autoBuy: Bool, maxQty: Int, character:
     let ok = (runError == nil && unitPrice != nil && itemVerified && billingStopped)
     let shouldBuy = ok && (unitPrice! >= minPrice && unitPrice! <= maxPrice)
     let finalCash = cashAfter ?? cashBefore
-    let pauseEval = evaluatePauseTask(cash: finalCash, unitPrice: unitPrice, maxPrice: maxPrice, blocker: detectedBlocker)
+    let pauseEval = evaluatePauseTask(cash: finalCash, unitPrice: unitPrice, minPrice: minPrice, maxPrice: maxPrice, blocker: detectedBlocker)
 
     let out = RunOutput(
         ok: ok,
@@ -1009,22 +1009,24 @@ func runSelfTest() {
 
     // 3. Buy safety valves
     let goodDeal = ParsedPriceInfo(unitPrice: 1_505_000, totalPrice: 1_505_000, cash: 29_388_731, stock: 50, itemVerified: true)
-    assertEq(evaluateBuyGuard(parsed: goodDeal, itemVerifiedInSession: true, autoBuy: false, minPrice: 1_200_000, maxPrice: 1_510_000, boughtCount: 0, maxQty: 5, blocker: nil).allowed, false, "guard_readonly")
-    assertEq(evaluateBuyGuard(parsed: goodDeal, itemVerifiedInSession: true, autoBuy: true, minPrice: 1_200_000, maxPrice: 1_510_000, boughtCount: 0, maxQty: 5, blocker: nil).allowed, true, "guard_allow_valid")
-    assertEq(evaluateBuyGuard(parsed: goodDeal, itemVerifiedInSession: false, autoBuy: true, minPrice: 1_200_000, maxPrice: 1_510_000, boughtCount: 0, maxQty: 5, blocker: nil).allowed, false, "guard_reject_unverified")
-    assertEq(evaluateBuyGuard(parsed: goodDeal, itemVerifiedInSession: true, autoBuy: true, minPrice: 1_200_000, maxPrice: 1_510_000, boughtCount: 5, maxQty: 5, blocker: nil).allowed, false, "guard_reject_max_qty")
+    assertEq(evaluateBuyGuard(parsed: goodDeal, itemVerifiedInSession: true, autoBuy: false, minPrice: 1_500_000, maxPrice: 1_510_000, boughtCount: 0, maxQty: 5, blocker: nil).allowed, false, "guard_readonly")
+    assertEq(evaluateBuyGuard(parsed: goodDeal, itemVerifiedInSession: true, autoBuy: true, minPrice: 1_500_000, maxPrice: 1_510_000, boughtCount: 0, maxQty: 5, blocker: nil).allowed, true, "guard_allow_valid")
+    let floorDeal = ParsedPriceInfo(unitPrice: 1_500_000, totalPrice: 1_500_000, cash: 29_388_731, stock: 50, itemVerified: true)
+    assertEq(evaluateBuyGuard(parsed: floorDeal, itemVerifiedInSession: true, autoBuy: true, minPrice: 1_500_000, maxPrice: 1_510_000, boughtCount: 0, maxQty: 5, blocker: nil).allowed, true, "guard_allow_floor_150w")
+    assertEq(evaluateBuyGuard(parsed: goodDeal, itemVerifiedInSession: false, autoBuy: true, minPrice: 1_500_000, maxPrice: 1_510_000, boughtCount: 0, maxQty: 5, blocker: nil).allowed, false, "guard_reject_unverified")
+    assertEq(evaluateBuyGuard(parsed: goodDeal, itemVerifiedInSession: true, autoBuy: true, minPrice: 1_500_000, maxPrice: 1_510_000, boughtCount: 5, maxQty: 5, blocker: nil).allowed, false, "guard_reject_max_qty")
 
-    let ocrDropDigit = ParsedPriceInfo(unitPrice: 158_000, totalPrice: 158_000, cash: 29_388_731, stock: 50, itemVerified: true)
-    assertEq(evaluateBuyGuard(parsed: ocrDropDigit, itemVerifiedInSession: true, autoBuy: true, minPrice: 1_200_000, maxPrice: 1_510_000, boughtCount: 0, maxQty: 5, blocker: nil).allowed, false, "guard_reject_below_min")
+    let ocrDropDigit = ParsedPriceInfo(unitPrice: 1_499_999, totalPrice: 1_499_999, cash: 29_388_731, stock: 50, itemVerified: true)
+    assertEq(evaluateBuyGuard(parsed: ocrDropDigit, itemVerifiedInSession: true, autoBuy: true, minPrice: 1_500_000, maxPrice: 1_510_000, boughtCount: 0, maxQty: 5, blocker: nil).allowed, false, "guard_reject_below_min")
 
     let priceMismatch = ParsedPriceInfo(unitPrice: 1_505_000, totalPrice: 3_010_000, cash: 29_388_731, stock: 50, itemVerified: true)
-    assertEq(evaluateBuyGuard(parsed: priceMismatch, itemVerifiedInSession: true, autoBuy: true, minPrice: 1_200_000, maxPrice: 1_510_000, boughtCount: 0, maxQty: 5, blocker: nil).allowed, false, "guard_reject_mismatch")
+    assertEq(evaluateBuyGuard(parsed: priceMismatch, itemVerifiedInSession: true, autoBuy: true, minPrice: 1_500_000, maxPrice: 1_510_000, boughtCount: 0, maxQty: 5, blocker: nil).allowed, false, "guard_reject_mismatch")
 
     let tooExpensive = ParsedPriceInfo(unitPrice: 1_587_000, totalPrice: 1_587_000, cash: 29_388_731, stock: 50, itemVerified: true)
-    assertEq(evaluateBuyGuard(parsed: tooExpensive, itemVerifiedInSession: true, autoBuy: true, minPrice: 1_200_000, maxPrice: 1_510_000, boughtCount: 0, maxQty: 5, blocker: nil).allowed, false, "guard_reject_above_max")
+    assertEq(evaluateBuyGuard(parsed: tooExpensive, itemVerifiedInSession: true, autoBuy: true, minPrice: 1_500_000, maxPrice: 1_510_000, boughtCount: 0, maxQty: 5, blocker: nil).allowed, false, "guard_reject_above_max")
 
-    let lowCash = ParsedPriceInfo(unitPrice: 1_505_000, totalPrice: 1_505_000, cash: 1_000_000, stock: 50, itemVerified: true)
-    assertEq(evaluateBuyGuard(parsed: lowCash, itemVerifiedInSession: true, autoBuy: true, minPrice: 1_200_000, maxPrice: 1_510_000, boughtCount: 0, maxQty: 5, blocker: nil).allowed, false, "guard_reject_low_cash")
+    let lowCash = ParsedPriceInfo(unitPrice: 1_505_000, totalPrice: 1_505_000, cash: 1_490_000, stock: 50, itemVerified: true)
+    assertEq(evaluateBuyGuard(parsed: lowCash, itemVerifiedInSession: true, autoBuy: true, minPrice: 1_500_000, maxPrice: 1_510_000, boughtCount: 0, maxQty: 5, blocker: nil).allowed, false, "guard_reject_low_cash")
 
     assertEq(detectBuyBlocker([OCRItem(text: "请解除安全锁后再购买", rx: 0.50, ry: 0.48)]) != nil, true, "blocker_lock_detected")
     assertEq(detectBuyBlocker([OCRItem(text: "世界频道：安全锁", rx: 0.12, ry: 0.85)]) == nil, true, "blocker_ignores_chat")
@@ -1033,9 +1035,9 @@ func runSelfTest() {
     assertEq(isPurchaseConfirmed(prevCash: 29_388_731, newCash: 27_883_731, unitPrice: 1_505_000), true, "confirm_cash_delta_exact")
     assertEq(isPurchaseConfirmed(prevCash: 29_388_731, newCash: 29_388_731, unitPrice: 1_505_000), false, "confirm_cash_unchanged")
     assertEq(isPurchaseConfirmed(prevCash: 29_388_731, newCash: 10_000_000, unitPrice: 1_505_000), false, "confirm_cash_delta_anomaly")
-    assertEq(evaluatePauseTask(cash: 29_388_731, unitPrice: 1_587_000, maxPrice: 1_510_000, blocker: nil).pause, false, "pause_enough_cash")
-    assertEq(evaluatePauseTask(cash: 1_100_000, unitPrice: 1_587_000, maxPrice: 1_510_000, blocker: nil).pause, true, "pause_low_cash")
-    assertEq(evaluatePauseTask(cash: 29_388_731, unitPrice: 1_500_000, maxPrice: 1_510_000, blocker: "道具栏已满，已停止购买").pause, true, "pause_bag_full")
+    assertEq(evaluatePauseTask(cash: 29_388_731, unitPrice: 1_587_000, minPrice: 1_500_000, maxPrice: 1_510_000, blocker: nil).pause, false, "pause_enough_cash")
+    assertEq(evaluatePauseTask(cash: 1_499_999, unitPrice: 1_587_000, minPrice: 1_500_000, maxPrice: 1_510_000, blocker: nil).pause, true, "pause_low_cash")
+    assertEq(evaluatePauseTask(cash: 29_388_731, unitPrice: 1_500_000, minPrice: 1_500_000, maxPrice: 1_510_000, blocker: "道具栏已满，已停止购买").pause, true, "pause_bag_full")
 
     struct TestOut: Codable { let ok: Bool; let passed: Int; let failed: Int }
     printJSON(TestOut(ok: failed == 0, passed: passed, failed: failed))
@@ -1059,7 +1061,7 @@ case "status":
 case "logout":
     cmdLogout()
 case "run":
-    var minPrice = 1_200_000
+    var minPrice = 1_500_000
     var maxPrice = 1_510_000
     var autoBuy = false
     var maxQty = 5
