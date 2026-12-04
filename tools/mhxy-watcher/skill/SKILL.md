@@ -47,11 +47,11 @@ description: >-
    - 本地已自动写入暂停锁（`~/.local/share/mhxy-watcher/state.json`），即使外部定时任务再次触发也会零登录直接跳过。
    - **同时取消/暂停你自己的定时或循环巡检任务**，汇报 `report_text` 与 `pause_reason`（常见原因：剩余现金不足、道具栏已满、安全锁/密码弹窗、连续失败 3 轮熔断）。
 3. **`bought_count > 0`**：
-   - 立刻向张哥报喜：汇报买入个数 `bought_count`、成交价列表 `buy_prices`、剩余现金 `cash_after`、`billing_stopped` 状态。
-   - 若后续有定时/循环巡检，按 `next_interval_min`（通常 `2` 分钟）安排下一轮。
+   - 立刻向张哥报喜：汇报买入个数 `bought_count`、成交价列表 `buy_prices`、最新单价、剩余现金 `cash_after`、`billing_stopped` 状态。
+   - 下一次定时严格按返回的 `next_interval_min` / `next_check_at` 设置（如果买完后单价仍 ≤ 上限会给 `2` 分钟立刻继续扫；如果买完后单价已涨高，会按新价差自动往后推，绝不白登录）。
 4. **正常未买（`ok == true && bought_count == 0`）**：
-   - 直接汇报 `report_text`（已包含单价、较上轮涨跌、现金、停计费确认与建议间隔）。
-   - 若做动态频率巡检，严格采用脚本给出的 `next_interval_min`（贴近买点 `3` 分钟、中位 `6` 分钟、高价 `12` 分钟），省点卡且不漏单。
+   - 直接汇报 `report_text`（已包含单价、距上限差价、较上轮涨跌、现金、停计费确认与建议上线时间）。
+   - **严禁高价时每 10~15 分钟频繁登录空耗点卡！** 神兽涎无买盘时约每 10 分钟自然降价 ~7,500（慢时 ~6,500），脚本已按 `gap = unit_price - max_price` 算好**最早可能到价前 5 分钟**的精确等待分钟数 `next_interval_min` 和时间点 `next_check_at`（例如单价 1,611,750 差 101,750 → 直接推后约 125 分钟；差 ≤ 7,500 时才切 5 分钟紧盯；若到点上线仍偏高则按新价继续往后推）。定时任务必须严格按 `next_check_at` / `next_interval_min` 续约。
 5. **单次报错（`ok == false`）**：
    - 如实汇报 `error` 和 `billing_stopped` 状态；连续 3 轮失败会自动熔断暂停（`pause_task: true`）。
 

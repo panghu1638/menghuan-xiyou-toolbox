@@ -97,6 +97,7 @@ struct RunOutput: Codable {
     var pause_task: Bool
     var pause_reason: String?
     var next_interval_min: Int?
+    var next_check_at: String?
     var report_text: String
     var cash_before: Int?
     var cash_after: Int?
@@ -436,14 +437,29 @@ func evaluatePauseTask(cash: Int?, unitPrice: Int?, minPrice: Int, maxPrice: Int
     return (false, nil)
 }
 
-func suggestNextIntervalMin(unitPrice: Int?, maxPrice: Int, boughtCount: Int, pauseTask: Bool, ok: Bool) -> Int? {
+func suggestNextIntervalMin(unitPrice: Int?, maxPrice: Int, boughtCount: Int, pauseTask: Bool, ok: Bool, decayPer10Min: Int = 7_500) -> Int? {
     if pauseTask { return nil }
-    if !ok { return 5 }
-    if boughtCount > 0 { return 2 }
-    guard let p = unitPrice else { return 5 }
-    if p <= maxPrice + 15_000 { return 3 }
-    if p <= maxPrice + 50_000 { return 6 }
-    return 12
+    if !ok { return 10 }
+    guard let p = unitPrice else { return 10 }
+    let gap = p - maxPrice
+    // Still <= maxPrice after hitting per-run cap -> come back quickly to keep buying
+    if gap <= 0 { return 2 }
+    // Within 1 decay step (<= 7,500 away) -> check in 5 min to catch the drop
+    if gap <= decayPer10Min { return 5 }
+    // Within 2 decay steps (<= 15,000 away) -> check in 10 min
+    if gap <= decayPer10Min * 2 { return 10 }
+    // Far above threshold: decay ~7,500 per 10 min -> sleep until ~5 min before expected arrival, cap at 240 min
+    let rounds = Int(floor(Double(gap) / Double(max(1, decayPer10Min))))
+    let mins = rounds * 10 - 5
+    return min(240, max(10, mins))
+}
+
+func formatFutureClock(minutesFromNow: Int?, now: Date = Date()) -> String? {
+    guard let mins = minutesFromNow else { return nil }
+    let f = DateFormatter()
+    f.timeZone = TimeZone(identifier: "Asia/Shanghai") ?? .current
+    f.dateFormat = "HH:mm"
+    return f.string(from: now.addingTimeInterval(Double(mins) * 60.0))
 }
 
 func buildReportText(
@@ -459,6 +475,7 @@ func buildReportText(
     pauseTask: Bool,
     pauseReason: String?,
     nextIntervalMin: Int?,
+    nextCheckAt: String?,
     error: String?
 ) -> String {
     let billingStr = billingStopped ? "计费已停" : "⚠️未确认停计费（请立刻排查！）"
@@ -469,12 +486,16 @@ func buildReportText(
     if boughtCount > 0 {
         let pList = buyPrices.map(formatNum).joined(separator: " / ")
         parts.append("🎉 已买入 \(boughtCount) 个神兽涎（成交价 \(pList)）")
+        if let p = unitPrice {
+            parts.append("最新单价 \(formatNum(p))")
+        }
     } else if let p = unitPrice {
         var deltaStr = ""
         if let d = priceDelta {
             deltaStr = d > 0 ? "（较上轮 +\(formatNum(d))）" : (d < 0 ? "（较上轮 \(formatNum(d))）" : "（与上轮持平）")
         }
-        let cmp = p <= maxPrice ? "≤ 上限 \(formatNum(maxPrice))" : "高于上限 \(formatNum(maxPrice)) 未买"
+        let gap = p - maxPrice
+        let cmp = gap <= 0 ? "≤ 上限 \(formatNum(maxPrice))" : "距上限 \(formatNum(maxPrice)) 还差 \(formatNum(gap)) 未买"
         parts.append("神兽涎单价 \(formatNum(p))\(deltaStr)，\(cmp)")
     } else if let err = error {
         parts.append("❌ 本轮异常：\(err)")
@@ -488,7 +509,9 @@ func buildReportText(
     if pauseTask {
         parts.append("⏸️ 已触发自动暂停：\(pauseReason ?? "请人工检查")")
     } else if let mins = nextIntervalMin {
-        parts.append("建议 \(mins) 分钟后再查")
+        let atStr = nextCheckAt.map { "（约 \($0)）" } ?? ""
+        let hint = mins >= 20 ? "，中间免登录省点卡" : ""
+        parts.append("建议 \(mins) 分钟后\(atStr)再查\(hint)")
     }
     return parts.joined(separator: "；")
 }
@@ -914,14 +937,14 @@ func cmdRun(minPrice: Int, maxPrice: Int, autoBuy: Bool, maxQty: Int, character:
             ok: true, skippedDueToPause: true, unitPrice: persisted.last_price, priceDelta: nil,
             maxPrice: maxPrice, boughtCount: 0, buyPrices: [], cash: persisted.last_cash,
             billingStopped: true, pauseTask: true, pauseReason: persisted.pause_reason,
-            nextIntervalMin: nil, error: nil
+            nextIntervalMin: nil, nextCheckAt: nil, error: nil
         )
         printJSON(RunOutput(
             ok: true, skipped_due_to_pause: true, item: "神兽涎",
             unit_price: persisted.last_price, price_delta: nil, total_price: nil,
             min_price: minPrice, max_price: maxPrice, auto_buy: autoBuy, max_qty: maxQty,
             should_buy: false, bought_count: 0, buy_prices: [], buy_stop_reason: persisted.pause_reason,
-            pause_task: true, pause_reason: persisted.pause_reason, next_interval_min: nil,
+            pause_task: true, pause_reason: persisted.pause_reason, next_interval_min: nil, next_check_at: nil,
             report_text: report, cash_before: persisted.last_cash, cash_after: persisted.last_cash,
             cash: persisted.last_cash, stock: persisted.last_stock, item_verified: false,
             billing_stopped: true, final_state: "paused_skipped", capture_count: 0,
@@ -957,18 +980,19 @@ func cmdRun(minPrice: Int, maxPrice: Int, autoBuy: Bool, maxQty: Int, character:
         saveState(persisted)
         let errMsg = "未找到「iPhone镜像」窗口"
         let nextMin = suggestNextIntervalMin(unitPrice: nil, maxPrice: maxPrice, boughtCount: 0, pauseTask: pauseEval.pause, ok: false)
+        let nextAt = formatFutureClock(minutesFromNow: nextMin)
         let report = buildReportText(
             ok: false, skippedDueToPause: false, unitPrice: nil, priceDelta: nil,
             maxPrice: maxPrice, boughtCount: 0, buyPrices: [], cash: persisted.last_cash,
             billingStopped: true, pauseTask: pauseEval.pause, pauseReason: pauseEval.reason,
-            nextIntervalMin: nextMin, error: errMsg
+            nextIntervalMin: nextMin, nextCheckAt: nextAt, error: errMsg
         )
         appendHistory(HistoryRecord(ts: isoNow(), ok: false, unit_price: nil, cash: persisted.last_cash, stock: nil, bought_count: 0, buy_prices: [], pause_task: pauseEval.pause, pause_reason: pauseEval.reason, error: errMsg, elapsed_sec: round2(Date().timeIntervalSince(tAll))))
         printJSON(RunOutput(
             ok: false, skipped_due_to_pause: false, item: "神兽涎", unit_price: nil, price_delta: nil, total_price: nil,
             min_price: minPrice, max_price: maxPrice, auto_buy: autoBuy, max_qty: maxQty,
             should_buy: false, bought_count: 0, buy_prices: [], buy_stop_reason: nil,
-            pause_task: pauseEval.pause, pause_reason: pauseEval.reason, next_interval_min: nextMin,
+            pause_task: pauseEval.pause, pause_reason: pauseEval.reason, next_interval_min: nextMin, next_check_at: nextAt,
             report_text: report, cash_before: nil, cash_after: nil, cash: persisted.last_cash, stock: nil,
             item_verified: false, billing_stopped: true, final_state: "unknown",
             capture_count: gCaptureCount, elapsed_sec: round2(Date().timeIntervalSince(tAll)),
@@ -1265,11 +1289,12 @@ func cmdRun(minPrice: Int, maxPrice: Int, autoBuy: Bool, maxQty: Int, character:
 
     let elapsed = round2(Date().timeIntervalSince(tAll))
     let nextMin = suggestNextIntervalMin(unitPrice: unitPrice, maxPrice: maxPrice, boughtCount: boughtCount, pauseTask: pauseEval.pause, ok: ok)
+    let nextAt = formatFutureClock(minutesFromNow: nextMin)
     let report = buildReportText(
         ok: ok, skippedDueToPause: false, unitPrice: unitPrice, priceDelta: priceDelta,
         maxPrice: maxPrice, boughtCount: boughtCount, buyPrices: buyPrices, cash: finalCash,
         billingStopped: billingStopped, pauseTask: pauseEval.pause, pauseReason: pauseEval.reason,
-        nextIntervalMin: nextMin, error: runError
+        nextIntervalMin: nextMin, nextCheckAt: nextAt, error: runError
     )
 
     appendHistory(HistoryRecord(
@@ -1296,6 +1321,7 @@ func cmdRun(minPrice: Int, maxPrice: Int, autoBuy: Bool, maxQty: Int, character:
         pause_task: pauseEval.pause,
         pause_reason: pauseEval.reason,
         next_interval_min: nextMin,
+        next_check_at: nextAt,
         report_text: report,
         cash_before: cashBefore,
         cash_after: cashAfter,
@@ -1405,10 +1431,11 @@ func runSelfTest() {
     assertEq(evaluatePauseTask(cash: 29_388_731, unitPrice: 1_500_000, minPrice: 1_500_000, maxPrice: 1_510_000, blocker: "道具栏已满，已停止购买").pause, true, "pause_bag_full")
     assertEq(evaluatePauseTask(cash: 29_388_731, unitPrice: nil, minPrice: 1_500_000, maxPrice: 1_510_000, blocker: nil, consecutiveErrors: 3).pause, true, "pause_3_errors")
 
-    assertEq(suggestNextIntervalMin(unitPrice: 1_505_000, maxPrice: 1_510_000, boughtCount: 1, pauseTask: false, ok: true), 2, "interval_bought")
-    assertEq(suggestNextIntervalMin(unitPrice: 1_520_000, maxPrice: 1_510_000, boughtCount: 0, pauseTask: false, ok: true), 3, "interval_near_target")
-    assertEq(suggestNextIntervalMin(unitPrice: 1_545_000, maxPrice: 1_510_000, boughtCount: 0, pauseTask: false, ok: true), 6, "interval_mid")
-    assertEq(suggestNextIntervalMin(unitPrice: 1_587_000, maxPrice: 1_510_000, boughtCount: 0, pauseTask: false, ok: true), 12, "interval_high")
+    assertEq(suggestNextIntervalMin(unitPrice: 1_505_000, maxPrice: 1_510_000, boughtCount: 5, pauseTask: false, ok: true), 2, "interval_still_below_max")
+    assertEq(suggestNextIntervalMin(unitPrice: 1_516_000, maxPrice: 1_510_000, boughtCount: 0, pauseTask: false, ok: true), 5, "interval_within_1_decay")
+    assertEq(suggestNextIntervalMin(unitPrice: 1_522_000, maxPrice: 1_510_000, boughtCount: 0, pauseTask: false, ok: true), 10, "interval_within_2_decay")
+    assertEq(suggestNextIntervalMin(unitPrice: 1_598_700, maxPrice: 1_510_000, boughtCount: 0, pauseTask: false, ok: true), 105, "interval_decay_1598700")
+    assertEq(suggestNextIntervalMin(unitPrice: 1_611_750, maxPrice: 1_510_000, boughtCount: 0, pauseTask: false, ok: true), 125, "interval_decay_1611750")
     assertEq(suggestNextIntervalMin(unitPrice: 1_505_000, maxPrice: 1_510_000, boughtCount: 0, pauseTask: true, ok: true), nil, "interval_paused")
 
     struct TestOut: Codable { let ok: Bool; let passed: Int; let failed: Int }
