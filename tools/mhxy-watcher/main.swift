@@ -2,6 +2,9 @@ import Foundation
 import CoreGraphics
 import Vision
 import AppKit
+import ScreenCaptureKit
+import ImageIO
+import UniformTypeIdentifiers
 
 // MARK: - Models
 
@@ -55,6 +58,7 @@ struct RunOutput: Codable {
     var item_verified: Bool
     var billing_stopped: Bool
     var final_state: String
+    var capture_count: Int
     var elapsed_sec: Double
     var error: String?
     var timings: Timings
@@ -74,6 +78,7 @@ struct LogoutOutput: Codable {
     var ok: Bool
     var billing_stopped: Bool
     var final_state: String
+    var capture_count: Int
     var elapsed_sec: Double
     var error: String?
 }
@@ -170,7 +175,7 @@ func parsePriceInfo(_ items: [OCRItem]) -> ParsedPriceInfo {
         }
     }
 
-    // 3. Cash: rx in [0.83, 0.93], ry in [0.83, 0.87] (tight around cash box, excludes background stalls at rx>0.94)
+    // 3. Cash: rx in [0.83, 0.93], ry in [0.83, 0.87]
     for it in items where it.rx >= 0.83 && it.rx <= 0.93 && it.ry >= 0.83 && it.ry <= 0.87 {
         for run in extractDigitRuns(it.text) where run.count >= 4 {
             if let val = Int(run) {
@@ -199,7 +204,9 @@ func findBox(_ items: [OCRItem], containing keyword: String) -> OCRItem? {
     return items.first { $0.text.contains(keyword) }
 }
 
-// MARK: - Window & Automation Helpers
+// MARK: - Window, Silent In-Memory ScreenCaptureKit & Click Helpers
+
+var gCaptureCount = 0
 
 func logErr(_ msg: String) {
     if let data = ("[mhxy-watcher] " + msg + "\n").data(using: .utf8) {
@@ -240,7 +247,7 @@ func clickRel(_ win: WindowBounds, rx: Double, ry: Double) {
     let py = Int((win.y + ry * win.h).rounded())
     let p = Process()
     p.executableURL = URL(fileURLWithPath: "/opt/homebrew/bin/cliclick")
-    p.arguments = ["m:\(px),\(py)", "w:60", "c:\(px),\(py)"]
+    p.arguments = ["m:\(px),\(py)", "w:55", "c:\(px),\(py)"]
     p.standardOutput = FileHandle.nullDevice
     p.standardError = FileHandle.nullDevice
     try? p.run()
@@ -251,25 +258,57 @@ func sleepSec(_ seconds: Double) {
     usleep(UInt32(max(0, seconds) * 1_000_000))
 }
 
-func captureAndOCR(_ win: WindowBounds, fast: Bool = false, saveTo: String? = nil) throws -> [OCRItem] {
-    let path = saveTo ?? (NSTemporaryDirectory() + "mhxy_watcher_\(UUID().uuidString).png")
-    defer {
-        if saveTo == nil {
-            try? FileManager.default.removeItem(atPath: path)
-        }
+func saveCGImagePNG(_ cg: CGImage, to path: String) {
+    let url = URL(fileURLWithPath: path)
+    if let dest = CGImageDestinationCreateWithURL(url as CFURL, UTType.png.identifier as CFString, 1, nil) {
+        CGImageDestinationAddImage(dest, cg, nil)
+        CGImageDestinationFinalize(dest)
     }
+}
 
-    let p = Process()
-    p.executableURL = URL(fileURLWithPath: "/usr/sbin/screencapture")
-    p.arguments = ["-l", "\(win.wid)", "-x", "-o", path]
-    p.standardOutput = FileHandle.nullDevice
-    p.standardError = FileHandle.nullDevice
-    try p.run()
-    p.waitUntilExit()
+func captureWindowInMemory(_ wid: UInt32) throws -> CGImage {
+    let _ = CGMainDisplayID()
+    let sem = DispatchSemaphore(value: 0)
+    var captured: CGImage?
+    var capturedErr: Error?
 
-    guard let img = NSImage(contentsOfFile: path),
-          let cg = img.cgImage(forProposedRect: nil, context: nil, hints: nil) else {
-        throw NSError(domain: "mhxy-watcher", code: 10, userInfo: [NSLocalizedDescriptionKey: "screencapture 读取失败，请确认屏幕录制权限"])
+    Task {
+        do {
+            let content = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true)
+            guard let scWin = content.windows.first(where: { $0.windowID == wid })
+                    ?? content.windows.first(where: {
+                        let name = $0.owningApplication?.applicationName ?? ""
+                        return (name == "iPhone镜像" || name == "iPhone Mirroring") && $0.windowLayer == 0
+                    }) else {
+                throw NSError(domain: "mhxy-watcher", code: 11, userInfo: [NSLocalizedDescriptionKey: "ScreenCaptureKit 未找到「iPhone镜像」窗口"])
+            }
+            let filter = SCContentFilter(desktopIndependentWindow: scWin)
+            let cfg = SCStreamConfiguration()
+            cfg.width = Int(scWin.frame.width * 2)
+            cfg.height = Int(scWin.frame.height * 2)
+            cfg.showsCursor = false
+            captured = try await SCScreenshotManager.captureImage(contentFilter: filter, configuration: cfg)
+        } catch {
+            capturedErr = error
+        }
+        sem.signal()
+    }
+    sem.wait()
+
+    if let err = capturedErr {
+        throw err
+    }
+    guard let img = captured else {
+        throw NSError(domain: "mhxy-watcher", code: 12, userInfo: [NSLocalizedDescriptionKey: "内存采图失败，请确认屏幕录制权限"])
+    }
+    return img
+}
+
+func captureAndOCR(_ win: WindowBounds, saveTo: String? = nil) throws -> [OCRItem] {
+    gCaptureCount += 1
+    let cg = try captureWindowInMemory(win.wid)
+    if let path = saveTo {
+        saveCGImagePNG(cg, to: path)
     }
 
     let req = VNRecognizeTextRequest()
@@ -287,39 +326,68 @@ func captureAndOCR(_ win: WindowBounds, fast: Bool = false, saveTo: String? = ni
     return results
 }
 
-func waitForState(_ win: WindowBounds, targets: Set<GameState>, timeout: Double, pollInterval: Double = 0.16) throws -> (GameState, [OCRItem]) {
-    let deadline = Date().addingTimeInterval(timeout)
+func waitForState(_ win: WindowBounds, targets: Set<GameState>, initialDelay: Double, maxChecks: Int, checkInterval: Double = 0.9) throws -> (GameState, [OCRItem]) {
+    if initialDelay > 0 {
+        sleepSec(initialDelay)
+    }
     var lastState: GameState = .unknown
     var lastItems: [OCRItem] = []
-    while true {
-        let items = try captureAndOCR(win, fast: true)
+    for i in 0..<max(1, maxChecks) {
+        let items = try captureAndOCR(win)
         let state = detectState(items)
         lastState = state
         lastItems = items
         if state == .shareOverlay {
             clickRel(win, rx: 0.920, ry: 0.125)
-            sleepSec(0.25)
+            sleepSec(0.35)
             continue
         }
         if targets.contains(state) {
             return (state, items)
         }
-        if Date() >= deadline {
-            return (lastState, lastItems)
+        if i + 1 < maxChecks {
+            sleepSec(checkInterval)
         }
-        sleepSec(pollInterval)
     }
+    return (lastState, lastItems)
 }
 
-func ensureLogout(_ win: WindowBounds) -> (stopped: Bool, finalState: GameState) {
-    activateMirroringApp()
-    var lastState: GameState = .unknown
+func fastLogoutFromShop(_ win: WindowBounds) -> (stopped: Bool, finalState: GameState) {
+    // Single click X closes the shop (a second click at 0.935,0.105 would hit the character portrait behind X!)
+    clickRel(win, rx: 0.935, ry: 0.105)
+    sleepSec(0.42)
+    clickRel(win, rx: 0.432, ry: 0.900)
+    sleepSec(0.65)
+    clickRel(win, rx: 0.771, ry: 0.855)
+    sleepSec(0.38)
+    clickRel(win, rx: 0.589, ry: 0.603)
 
+    if let (st, _) = try? waitForState(win, targets: [.charSelect, .enterGate], initialDelay: 2.8, maxChecks: 3, checkInterval: 1.0) {
+        if st == .charSelect || st == .enterGate {
+            return (true, st)
+        }
+        return (false, st)
+    }
+    return (false, .unknown)
+}
+
+func ensureLogout(_ win: WindowBounds, startFromShop: Bool = false) -> (stopped: Bool, finalState: GameState) {
+    activateMirroringApp()
+
+    if startFromShop {
+        let fast = fastLogoutFromShop(win)
+        if fast.stopped {
+            return fast
+        }
+        logErr("fast logout landed in \(fast.finalState.rawValue), running recovery...")
+    }
+
+    var lastState: GameState = .unknown
     for attempt in 1...3 {
-        logErr("logout attempt \(attempt)")
+        logErr("logout recovery attempt \(attempt)")
         guard let currentWin = findMirroringWindow() ?? Optional(win) else { break }
-        guard let items = try? captureAndOCR(currentWin, fast: true) else {
-            sleepSec(0.3)
+        guard let items = try? captureAndOCR(currentWin) else {
+            sleepSec(0.5)
             continue
         }
         let state = detectState(items)
@@ -328,20 +396,14 @@ func ensureLogout(_ win: WindowBounds) -> (stopped: Bool, finalState: GameState)
         if state == .charSelect || state == .enterGate {
             return (true, state)
         }
-
         if state == .shareOverlay {
             clickRel(currentWin, rx: 0.920, ry: 0.125)
-            sleepSec(0.25)
+            sleepSec(0.35)
             continue
         }
-
         if state == .exitConfirm {
-            if let confirmBox = findBox(items, containing: "确认") {
-                clickRel(currentWin, rx: confirmBox.rx, ry: confirmBox.ry)
-            } else {
-                clickRel(currentWin, rx: 0.589, ry: 0.603)
-            }
-            if let (st, _) = try? waitForState(currentWin, targets: [.charSelect, .enterGate], timeout: 4.5, pollInterval: 0.25) {
+            clickRel(currentWin, rx: 0.589, ry: 0.603)
+            if let (st, _) = try? waitForState(currentWin, targets: [.charSelect, .enterGate], initialDelay: 2.8, maxChecks: 3, checkInterval: 1.0) {
                 lastState = st
                 if st == .charSelect || st == .enterGate { return (true, st) }
             }
@@ -349,49 +411,24 @@ func ensureLogout(_ win: WindowBounds) -> (stopped: Bool, finalState: GameState)
         }
 
         if state == .shopOpen {
-            // Double-click X to dismiss tooltip (if any) and close shop
             clickRel(currentWin, rx: 0.935, ry: 0.105)
-            sleepSec(0.28)
-            clickRel(currentWin, rx: 0.935, ry: 0.105)
-            sleepSec(0.32)
+            sleepSec(0.42)
         } else if state == .merchantDialog {
             clickRel(currentWin, rx: 0.931, ry: 0.746)
-            sleepSec(0.35)
+            sleepSec(0.38)
         }
 
-        var sentExitCombo = false
         if state != .sysMenu {
             clickRel(currentWin, rx: 0.432, ry: 0.900)
-            if let (st, sysItems) = try? waitForState(currentWin, targets: [.sysMenu, .exitConfirm, .charSelect, .enterGate], timeout: 2.2, pollInterval: 0.2) {
-                lastState = st
-                if st == .charSelect || st == .enterGate { return (true, st) }
-                if st == .sysMenu {
-                    // One-shot exit combo: 退出 -> 0.35s -> 确认 (no OCR gap so confirm dialog never times out!)
-                    let exitRx = findBox(sysItems, containing: "退出")?.rx ?? 0.771
-                    let exitRy = max(0.0, (findBox(sysItems, containing: "退出")?.ry ?? 0.878) - 0.023)
-                    clickRel(currentWin, rx: exitRx, ry: exitRy)
-                    sleepSec(0.35)
-                    clickRel(currentWin, rx: 0.589, ry: 0.603)
-                    sentExitCombo = true
-                } else if st == .exitConfirm {
-                    clickRel(currentWin, rx: 0.589, ry: 0.603)
-                    sentExitCombo = true
-                }
-            }
-        } else {
-            let exitRx = findBox(items, containing: "退出")?.rx ?? 0.771
-            let exitRy = max(0.0, (findBox(items, containing: "退出")?.ry ?? 0.878) - 0.023)
-            clickRel(currentWin, rx: exitRx, ry: exitRy)
-            sleepSec(0.35)
-            clickRel(currentWin, rx: 0.589, ry: 0.603)
-            sentExitCombo = true
+            sleepSec(0.65)
         }
 
-        if !sentExitCombo {
-            continue
-        }
+        // One-shot exit combo: 退出 -> 0.38s -> 确认
+        clickRel(currentWin, rx: 0.771, ry: 0.855)
+        sleepSec(0.38)
+        clickRel(currentWin, rx: 0.589, ry: 0.603)
 
-        if let (st, _) = try? waitForState(currentWin, targets: [.charSelect, .enterGate], timeout: 6.5, pollInterval: 0.25) {
+        if let (st, _) = try? waitForState(currentWin, targets: [.charSelect, .enterGate], initialDelay: 3.0, maxChecks: 3, checkInterval: 1.0) {
             lastState = st
             if st == .charSelect || st == .enterGate {
                 return (true, st)
@@ -415,6 +452,24 @@ func round2(_ v: Double) -> Double {
 
 // MARK: - Subcommands
 
+func cmdHelp() {
+    let text = """
+    mhxy-watcher — 原生 macOS《梦幻西游互通版》神兽涎极速查价与停计费 CLI（零 screencapture 弹窗）
+
+    用法:
+      mhxy-watcher run [--max-price 1510000] [--character 专业金牌狗托] [--save-screenshot path]
+          执行完整一轮：登录 → 宝石商人 → 查神兽涎单价与现金 → 一气呵成退出并确认停计费（只看价不买），stdout 输出单行 JSON。
+      mhxy-watcher status
+          只读内存采图 OCR 当前界面状态（不点击），stdout 输出 JSON。
+      mhxy-watcher logout
+          紧急强退并验证回到登录界面停计费，stdout 输出 JSON。
+      mhxy-watcher --self-test
+          运行内置解析与状态机单元测试。
+    """
+    print(text)
+    exit(0)
+}
+
 func cmdStatus() {
     guard let win = findMirroringWindow() else {
         printJSON(StatusOutput(ok: false, state: "unknown", window: nil, ocr_count: 0, ocr_sample: [], error: "未找到「iPhone镜像」窗口"))
@@ -434,14 +489,15 @@ func cmdStatus() {
 func cmdLogout() {
     let t0 = Date()
     guard let win = findMirroringWindow() else {
-        printJSON(LogoutOutput(ok: false, billing_stopped: false, final_state: "unknown", elapsed_sec: round2(Date().timeIntervalSince(t0)), error: "未找到「iPhone镜像」窗口"))
+        printJSON(LogoutOutput(ok: false, billing_stopped: false, final_state: "unknown", capture_count: gCaptureCount, elapsed_sec: round2(Date().timeIntervalSince(t0)), error: "未找到「iPhone镜像」窗口"))
         exit(1)
     }
-    let (stopped, finalState) = ensureLogout(win)
+    let (stopped, finalState) = ensureLogout(win, startFromShop: false)
     let out = LogoutOutput(
         ok: stopped,
         billing_stopped: stopped,
         final_state: finalState.rawValue,
+        capture_count: gCaptureCount,
         elapsed_sec: round2(Date().timeIntervalSince(t0)),
         error: stopped ? nil : "未能确认退回角色选择界面，请人工检查防止继续扣点卡！"
     )
@@ -458,12 +514,14 @@ func cmdRun(maxPrice: Int, character: String, saveScreenshot: String?) {
     var itemVerified = false
     var runError: String? = nil
     var enteredGame = false
+    var endedInShop = false
 
     guard let win = findMirroringWindow() else {
         printJSON(RunOutput(
             ok: false, item: "神兽涎", unit_price: nil, max_price: maxPrice, should_buy: false,
             cash: nil, stock: nil, item_verified: false, billing_stopped: false,
-            final_state: "unknown", elapsed_sec: round2(Date().timeIntervalSince(tAll)),
+            final_state: "unknown", capture_count: gCaptureCount,
+            elapsed_sec: round2(Date().timeIntervalSince(tAll)),
             error: "未找到「iPhone镜像」窗口", timings: timings, screenshot: nil
         ))
         exit(1)
@@ -472,26 +530,22 @@ func cmdRun(maxPrice: Int, character: String, saveScreenshot: String?) {
     activateMirroringApp()
 
     do {
-        // Step 1: Login
+        // Step 1: Login (single capture at start + single verify after load)
         let tLogin = Date()
-        var items = try captureAndOCR(win, fast: true)
+        var items = try captureAndOCR(win)
         var state = detectState(items)
+
         if state == .shareOverlay {
             clickRel(win, rx: 0.920, ry: 0.125)
-            sleepSec(0.25)
-            items = try captureAndOCR(win, fast: true)
+            sleepSec(0.35)
+            items = try captureAndOCR(win)
             state = detectState(items)
         }
 
         if state == .charSelect {
             let charBox = findBox(items, containing: character)
             clickRel(win, rx: charBox?.rx ?? 0.515, ry: charBox?.ry ?? 0.521)
-            var (st, nextItems) = try waitForState(win, targets: [.enterGate, .ingame], timeout: 2.0, pollInterval: 0.16)
-            if st == .charSelect {
-                // Retry once in case first click only focused iPhone Mirroring
-                clickRel(win, rx: charBox?.rx ?? 0.515, ry: charBox?.ry ?? 0.521)
-                (st, nextItems) = try waitForState(win, targets: [.enterGate, .ingame], timeout: 3.5, pollInterval: 0.16)
-            }
+            let (st, nextItems) = try waitForState(win, targets: [.enterGate, .ingame], initialDelay: 0.9, maxChecks: 3, checkInterval: 0.8)
             state = st
             items = nextItems
         }
@@ -500,11 +554,11 @@ func cmdRun(maxPrice: Int, character: String, saveScreenshot: String?) {
             let enterBox = findBox(items, containing: "进入互通版")
             clickRel(win, rx: enterBox?.rx ?? 0.501, ry: enterBox?.ry ?? 0.801)
             enteredGame = true
-            var (st, nextItems) = try waitForState(win, targets: [.ingame, .merchantDialog, .shopOpen], timeout: 3.5, pollInterval: 0.18)
+            var (st, nextItems) = try waitForState(win, targets: [.ingame, .merchantDialog, .shopOpen], initialDelay: 3.3, maxChecks: 4, checkInterval: 1.0)
             if st == .enterGate {
                 // Retry once in case first click only focused iPhone Mirroring
                 clickRel(win, rx: enterBox?.rx ?? 0.501, ry: enterBox?.ry ?? 0.801)
-                (st, nextItems) = try waitForState(win, targets: [.ingame, .merchantDialog, .shopOpen], timeout: 8.5, pollInterval: 0.2)
+                (st, nextItems) = try waitForState(win, targets: [.ingame, .merchantDialog, .shopOpen], initialDelay: 3.3, maxChecks: 4, checkInterval: 1.0)
             }
             state = st
             items = nextItems
@@ -518,69 +572,59 @@ func cmdRun(maxPrice: Int, character: String, saveScreenshot: String?) {
             throw NSError(domain: "mhxy-watcher", code: 20, userInfo: [NSLocalizedDescriptionKey: "登录超时或停留在未知界面: \(state.rawValue)"])
         }
 
-        // Step 2: Open Merchant & Read 神兽涎 Price
+        // Step 2: One-shot Merchant -> Shop -> 神兽涎 combo (only 1 capture on happy path!)
         let tMerch = Date()
         if state == .ingame {
             clickRel(win, rx: 0.500, ry: 0.450)
-            var (st, nextItems) = try waitForState(win, targets: [.merchantDialog, .shopOpen], timeout: 1.8, pollInterval: 0.2)
-            if st != .merchantDialog && st != .shopOpen {
-                // Retry slightly lower in case a stall sign overlapped
-                clickRel(win, rx: 0.500, ry: 0.480)
-                (st, nextItems) = try waitForState(win, targets: [.merchantDialog, .shopOpen], timeout: 2.5, pollInterval: 0.2)
-            }
-            state = st
-            items = nextItems
+            sleepSec(0.75)
+            clickRel(win, rx: 0.760, ry: 0.268)
+            sleepSec(0.70)
+            clickRel(win, rx: 0.678, ry: 0.425)
+            sleepSec(0.45)
+        } else if state == .merchantDialog {
+            clickRel(win, rx: 0.760, ry: 0.268)
+            sleepSec(0.70)
+            clickRel(win, rx: 0.678, ry: 0.425)
+            sleepSec(0.45)
+        } else if state == .shopOpen {
+            clickRel(win, rx: 0.678, ry: 0.425)
+            sleepSec(0.45)
         }
 
-        if state == .merchantDialog {
-            sleepSec(0.20)
-            // Click the LEFT side of "我想购买你那些珍品" (rx=0.760) to avoid the in-game "点击分享" toast (rx>=0.818)!
-            let buyBox = findBox(items, containing: "我想购买你那些珍品")
-            let bx = 0.760
-            let by = buyBox?.ry ?? 0.268
-            clickRel(win, rx: bx, ry: by)
-            var (st, nextItems) = try waitForState(win, targets: [.shopOpen], timeout: 1.6, pollInterval: 0.2)
-            if st == .merchantDialog {
-                clickRel(win, rx: bx, ry: by)
-                (st, nextItems) = try waitForState(win, targets: [.shopOpen], timeout: 2.5, pollInterval: 0.2)
-            }
-            state = st
-            items = nextItems
-        }
-
-        guard state == .shopOpen else {
-            throw NSError(domain: "mhxy-watcher", code: 21, userInfo: [NSLocalizedDescriptionKey: "未能打开宝石商人购买界面: \(state.rawValue)"])
-        }
-
-        // Default "所有物品" tab already has 神兽涎 at Row 2 Col 1 (rx=0.678, ry=0.425),
-        // completely to the LEFT of the in-game "点击分享" toast (rx>=0.78)!
-        sleepSec(0.15)
-        clickRel(win, rx: 0.678, ry: 0.425)
-        sleepSec(0.35)
-
-        for retry in 0...2 {
-            let shopItems = try captureAndOCR(win, saveTo: retry == 0 ? saveScreenshot : nil)
-            if detectState(shopItems) == .shareOverlay {
-                clickRel(win, rx: 0.920, ry: 0.125)
-                sleepSec(0.25)
-                clickRel(win, rx: 0.678, ry: 0.425)
-                sleepSec(0.35)
-                continue
-            }
-            let parsed = parsePriceInfo(shopItems)
-            unitPrice = parsed.unitPrice
-            cash = parsed.cash
-            stock = parsed.stock
-            itemVerified = parsed.itemVerified
-            if unitPrice != nil && itemVerified {
-                if saveScreenshot != nil && retry > 0 {
-                    _ = try? captureAndOCR(win, saveTo: saveScreenshot)
+        for attempt in 0...2 {
+            let shopItems = try captureAndOCR(win, saveTo: saveScreenshot)
+            let st = detectState(shopItems)
+            if st == .shopOpen {
+                endedInShop = true
+                let parsed = parsePriceInfo(shopItems)
+                unitPrice = parsed.unitPrice
+                cash = parsed.cash
+                stock = parsed.stock
+                itemVerified = parsed.itemVerified
+                if unitPrice != nil && itemVerified {
+                    break
                 }
-                break
-            }
-            if retry < 2 {
-                clickRel(win, rx: 0.678, ry: 0.425)
+                if attempt < 2 {
+                    clickRel(win, rx: 0.678, ry: 0.425)
+                    sleepSec(0.45)
+                }
+            } else if st == .shareOverlay {
+                clickRel(win, rx: 0.920, ry: 0.125)
                 sleepSec(0.35)
+            } else if st == .merchantDialog && attempt < 2 {
+                clickRel(win, rx: 0.760, ry: 0.268)
+                sleepSec(0.70)
+                clickRel(win, rx: 0.678, ry: 0.425)
+                sleepSec(0.45)
+            } else if st == .ingame && attempt < 2 {
+                clickRel(win, rx: 0.500, ry: 0.480)
+                sleepSec(0.75)
+                clickRel(win, rx: 0.760, ry: 0.268)
+                sleepSec(0.70)
+                clickRel(win, rx: 0.678, ry: 0.425)
+                sleepSec(0.45)
+            } else {
+                break
             }
         }
         timings.merchant = round2(Date().timeIntervalSince(tMerch))
@@ -594,12 +638,12 @@ func cmdRun(maxPrice: Int, character: String, saveScreenshot: String?) {
         runError = error.localizedDescription
     }
 
-    // Step 3: ALWAYS ensure logout if we entered the game
+    // Step 3: ALWAYS ensure logout if we entered the game (1 capture on happy path!)
     let tLogout = Date()
     var billingStopped = false
     var finalState: GameState = .unknown
     if enteredGame {
-        let res = ensureLogout(win)
+        let res = ensureLogout(win, startFromShop: endedInShop)
         billingStopped = res.stopped
         finalState = res.finalState
     } else if let items = try? captureAndOCR(win) {
@@ -627,6 +671,7 @@ func cmdRun(maxPrice: Int, character: String, saveScreenshot: String?) {
         item_verified: itemVerified,
         billing_stopped: billingStopped,
         final_state: finalState.rawValue,
+        capture_count: gCaptureCount,
         elapsed_sec: round2(Date().timeIntervalSince(tAll)),
         error: runError,
         timings: timings,
@@ -654,7 +699,6 @@ func runSelfTest() {
         }
     }
 
-    // 1. State detection
     assertEq(detectState([OCRItem(text: "角色选择", rx: 0.5, ry: 0.1)]), .charSelect, "state_char_select")
     assertEq(detectState([OCRItem(text: "进入互通版", rx: 0.5, ry: 0.8)]), .enterGate, "state_enter_gate")
     assertEq(detectState([OCRItem(text: "长安城", rx: 0.14, ry: 0.11)]), .ingame, "state_ingame")
@@ -664,7 +708,6 @@ func runSelfTest() {
     assertEq(detectState([OCRItem(text: "系统设置", rx: 0.50, ry: 0.14), OCRItem(text: "确定退出游戏并停止计费？", rx: 0.49, ry: 0.45)]), .exitConfirm, "state_exit_confirm")
     assertEq(detectState([OCRItem(text: "个人空间", rx: 0.08, ry: 0.27), OCRItem(text: "朋友圈", rx: 0.08, ry: 0.56), OCRItem(text: "我想购买你那些珍品", rx: 0.72, ry: 0.31)]), .shareOverlay, "state_share_overlay")
 
-    // 2. Price parsing: separated OCR boxes
     let sample1 = [
         OCRItem(text: "神兽涎", rx: 0.488, ry: 0.303),
         OCRItem(text: "96", rx: 0.664, ry: 0.395),
@@ -679,7 +722,6 @@ func runSelfTest() {
     assertEq(p1.stock, 96, "parse_stock")
     assertEq(p1.itemVerified, true, "parse_verified")
 
-    // 3. Price parsing: merged OCR boxes (real sample from step7)
     let sample2 = [
         OCRItem(text: "作仙露丸子", rx: 0.449, ry: 0.506),
         OCRItem(text: "单价（1542750", rx: 0.698, ry: 0.786),
@@ -691,7 +733,6 @@ func runSelfTest() {
     assertEq(p2.cash, 29388731, "parse_merged_cash")
     assertEq(p2.itemVerified, true, "parse_verified_alt")
 
-    // 4. Sanity bound rejects truncated/garbage price (< 100,000)
     let sample3 = [
         OCRItem(text: "神兽涎", rx: 0.488, ry: 0.303),
         OCRItem(text: "1542", rx: 0.721, ry: 0.787),
@@ -709,6 +750,9 @@ func runSelfTest() {
 let args = CommandLine.arguments
 if args.contains("--self-test") {
     runSelfTest()
+}
+if args.contains("--help") || args.contains("-h") || (args.count >= 2 && args[1] == "help") {
+    cmdHelp()
 }
 
 let sub = args.count >= 2 ? args[1] : "run"
@@ -737,6 +781,5 @@ case "run":
     }
     cmdRun(maxPrice: maxPrice, character: character, saveScreenshot: saveScreenshot)
 default:
-    logErr("Usage: mhxy-watcher [run|status|logout|--self-test] [--max-price 1510000] [--character 专业金牌狗托] [--save-screenshot path]")
-    exit(1)
+    cmdHelp()
 }
