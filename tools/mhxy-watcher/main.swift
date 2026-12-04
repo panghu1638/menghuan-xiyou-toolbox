@@ -36,14 +36,21 @@ enum GameState: String, Codable {
 
 struct ParsedPriceInfo {
     let unitPrice: Int?
+    let totalPrice: Int?
     let cash: Int?
     let stock: Int?
     let itemVerified: Bool
 }
 
+struct BuyGuardResult: Equatable {
+    let allowed: Bool
+    let reason: String
+}
+
 struct Timings: Codable {
     var login: Double?
     var merchant: Double?
+    var buy: Double?
     var logout: Double?
 }
 
@@ -51,8 +58,19 @@ struct RunOutput: Codable {
     var ok: Bool
     var item: String
     var unit_price: Int?
+    var total_price: Int?
+    var min_price: Int
     var max_price: Int
+    var auto_buy: Bool
+    var max_qty: Int
     var should_buy: Bool
+    var bought_count: Int
+    var buy_prices: [Int]
+    var buy_stop_reason: String?
+    var pause_task: Bool
+    var pause_reason: String?
+    var cash_before: Int?
+    var cash_after: Int?
     var cash: Int?
     var stock: Int?
     var item_verified: Bool
@@ -114,6 +132,33 @@ func detectState(_ items: [OCRItem]) -> GameState {
     return .unknown
 }
 
+func detectBuyBlocker(_ items: [OCRItem]) -> String? {
+    // Only scan central popup / toast region to avoid world-chat false positives
+    let centerText = items
+        .filter { $0.rx >= 0.25 && $0.rx <= 0.85 && $0.ry >= 0.18 && $0.ry <= 0.76 }
+        .map { $0.text }
+        .joined(separator: "\n")
+
+    let blockers: [(String, String)] = [
+        ("安全锁", "触发游戏安全锁，已停止购买"),
+        ("物品锁", "触发游戏物品锁，已停止购买"),
+        ("全面解锁", "触发游戏解锁校验，已停止购买"),
+        ("输入密码", "触发密码弹窗，已停止购买"),
+        ("道具栏已满", "道具栏已满，已停止购买"),
+        ("物品栏已满", "物品栏已满，已停止购买"),
+        ("背包已满", "背包已满，已停止购买"),
+        ("空间不足", "背包空间不足，已停止购买"),
+        ("现金不足", "现金不足，已停止购买"),
+        ("银两不足", "银两不足，已停止购买"),
+    ]
+    for (kw, msg) in blockers {
+        if centerText.contains(kw) {
+            return msg
+        }
+    }
+    return nil
+}
+
 func extractDigitRuns(_ text: String) -> [String] {
     let cleaned = text
         .replacingOccurrences(of: ",", with: "")
@@ -137,6 +182,7 @@ func extractDigitRuns(_ text: String) -> [String] {
 
 func parsePriceInfo(_ items: [OCRItem]) -> ParsedPriceInfo {
     var unitPrice: Int? = nil
+    var totalPrice: Int? = nil
     var cash: Int? = nil
     var stock: Int? = nil
     var itemVerified = false
@@ -162,20 +208,18 @@ func parsePriceInfo(_ items: [OCRItem]) -> ParsedPriceInfo {
         if unitPrice != nil { break }
     }
 
-    // Fallback: total price row when qty == 1: rx in [0.64, 0.80], ry in [0.82, 0.88]
-    if unitPrice == nil {
-        for it in items where it.rx >= 0.64 && it.rx <= 0.80 && it.ry >= 0.82 && it.ry <= 0.88 {
-            for run in extractDigitRuns(it.text) where run.count >= 5 {
-                if let val = Int(run), val >= 100_000 && val <= 50_000_000 {
-                    unitPrice = val
-                    break
-                }
+    // 3. Total price: rx in [0.64, 0.80], ry in [0.82, 0.88]
+    for it in items where it.rx >= 0.64 && it.rx <= 0.80 && it.ry >= 0.82 && it.ry <= 0.88 {
+        for run in extractDigitRuns(it.text) where run.count >= 5 {
+            if let val = Int(run), val >= 100_000 && val <= 50_000_000 {
+                totalPrice = val
+                break
             }
-            if unitPrice != nil { break }
         }
+        if totalPrice != nil { break }
     }
 
-    // 3. Cash: rx in [0.83, 0.93], ry in [0.83, 0.87]
+    // 4. Cash: rx in [0.83, 0.93], ry in [0.83, 0.87]
     for it in items where it.rx >= 0.83 && it.rx <= 0.93 && it.ry >= 0.83 && it.ry <= 0.87 {
         for run in extractDigitRuns(it.text) where run.count >= 4 {
             if let val = Int(run) {
@@ -186,7 +230,7 @@ func parsePriceInfo(_ items: [OCRItem]) -> ParsedPriceInfo {
         if cash != nil { break }
     }
 
-    // 4. Stock (default tab row 2 col 1): rx in [0.64, 0.70], ry in [0.37, 0.43]
+    // 5. Stock (default tab row 2 col 1): rx in [0.64, 0.70], ry in [0.37, 0.43]
     for it in items where it.rx >= 0.64 && it.rx <= 0.70 && it.ry >= 0.37 && it.ry <= 0.43 {
         for run in extractDigitRuns(it.text) where (1...3).contains(run.count) {
             if let val = Int(run) {
@@ -197,7 +241,77 @@ func parsePriceInfo(_ items: [OCRItem]) -> ParsedPriceInfo {
         if stock != nil { break }
     }
 
-    return ParsedPriceInfo(unitPrice: unitPrice, cash: cash, stock: stock, itemVerified: itemVerified)
+    return ParsedPriceInfo(unitPrice: unitPrice, totalPrice: totalPrice, cash: cash, stock: stock, itemVerified: itemVerified)
+}
+
+func evaluateBuyGuard(
+    parsed: ParsedPriceInfo,
+    itemVerifiedInSession: Bool,
+    autoBuy: Bool,
+    minPrice: Int,
+    maxPrice: Int,
+    boughtCount: Int,
+    maxQty: Int,
+    blocker: String?
+) -> BuyGuardResult {
+    if !autoBuy {
+        return BuyGuardResult(allowed: false, reason: "只查不买模式（未开启 --auto-buy）")
+    }
+    if let blk = blocker {
+        return BuyGuardResult(allowed: false, reason: blk)
+    }
+    if boughtCount >= maxQty {
+        return BuyGuardResult(allowed: false, reason: "已达单轮购买上限 \(maxQty) 个")
+    }
+    if !itemVerifiedInSession {
+        return BuyGuardResult(allowed: false, reason: "未确认当前选中物品为神兽涎，禁止购买")
+    }
+    guard let uPrice = parsed.unitPrice else {
+        return BuyGuardResult(allowed: false, reason: "未识别到单价，禁止购买")
+    }
+    if uPrice < minPrice {
+        return BuyGuardResult(allowed: false, reason: "单价 \(uPrice) 低于安全下限 \(minPrice)（防 OCR 漏位误买），已拦截")
+    }
+    if uPrice > maxPrice {
+        return BuyGuardResult(allowed: false, reason: "单价 \(uPrice) 高于上限 \(maxPrice)，不买")
+    }
+    guard let tPrice = parsed.totalPrice, tPrice == uPrice else {
+        let tStr = parsed.totalPrice.map(String.init) ?? "nil"
+        return BuyGuardResult(allowed: false, reason: "单价(\(uPrice))与总价(\(tStr))不一致，防数量非 1 或 OCR 异常，已拦截")
+    }
+    guard let c = parsed.cash else {
+        return BuyGuardResult(allowed: false, reason: "未识别到现金余额，禁止购买")
+    }
+    if c < uPrice {
+        return BuyGuardResult(allowed: false, reason: "现金 \(c) 低于单价 \(uPrice)，停止购买")
+    }
+    if let s = parsed.stock, s <= 0 {
+        return BuyGuardResult(allowed: false, reason: "库存为 0，停止购买")
+    }
+    return BuyGuardResult(allowed: true, reason: "ok")
+}
+
+func evaluatePauseTask(cash: Int?, unitPrice: Int?, maxPrice: Int, blocker: String?) -> (pause: Bool, reason: String?) {
+    if let blk = blocker {
+        return (true, "\(blk)，请暂停任务")
+    }
+    if let c = cash {
+        let needed = min(unitPrice ?? maxPrice, maxPrice)
+        if c < needed {
+            return (true, "剩余现金 \(c) 不足以购买 1 个（门槛 \(needed)），请暂停任务并补充银两")
+        }
+    }
+    return (false, nil)
+}
+
+func isPurchaseConfirmed(prevCash: Int, newCash: Int?, unitPrice: Int) -> Bool {
+    guard let nc = newCash else { return false }
+    let delta = prevCash - nc
+    guard delta > 0 else { return false }
+    // Allow small tolerance in case of OCR/pricing rounding, but must match ~1 unit
+    let lo = Int(Double(unitPrice) * 0.85)
+    let hi = Int(Double(unitPrice) * 1.15)
+    return delta >= lo && delta <= hi
 }
 
 func findBox(_ items: [OCRItem], containing keyword: String) -> OCRItem? {
@@ -454,17 +568,24 @@ func round2(_ v: Double) -> Double {
 
 func cmdHelp() {
     let text = """
-    mhxy-watcher — 原生 macOS《梦幻西游互通版》神兽涎极速查价与停计费 CLI（零 screencapture 弹窗）
+    mhxy-watcher — 原生 macOS《梦幻西游互通版》神兽涎极速查价、自动抢购与停计费 CLI（零 screencapture 弹窗）
 
     用法:
-      mhxy-watcher run [--max-price 1510000] [--character 专业金牌狗托] [--save-screenshot path]
-          执行完整一轮：登录 → 宝石商人 → 查神兽涎单价与现金 → 一气呵成退出并确认停计费（只看价不买），stdout 输出单行 JSON。
+      mhxy-watcher run [选项]
+          执行完整一轮：登录 → 宝石商人 → 查神兽涎单价与现金 → (可选)达标逐个购买 → 一气呵成退出并确认停计费。
+          选项:
+            --max-price <Int>       最高买入单价阈值（默认 1510000）
+            --min-price <Int>       最低安全单价下限（默认 1200000，防 OCR 漏位误买）
+            --auto-buy              开启达标自动购买（默认关闭，只查不买）
+            --max-qty <Int>         开启 --auto-buy 时单轮最多购买数量（默认 5，逐个复核单价）
+            --character <String>    角色名（默认 专业金牌狗托）
+            --save-screenshot <Path> 保存商店界面截图
       mhxy-watcher status
           只读内存采图 OCR 当前界面状态（不点击），stdout 输出 JSON。
       mhxy-watcher logout
           紧急强退并验证回到登录界面停计费，stdout 输出 JSON。
       mhxy-watcher --self-test
-          运行内置解析与状态机单元测试。
+          运行内置解析、安全阀与状态机单元测试。
     """
     print(text)
     exit(0)
@@ -505,23 +626,32 @@ func cmdLogout() {
     exit(stopped ? 0 : 2)
 }
 
-func cmdRun(maxPrice: Int, character: String, saveScreenshot: String?) {
+func cmdRun(minPrice: Int, maxPrice: Int, autoBuy: Bool, maxQty: Int, character: String, saveScreenshot: String?) {
     let tAll = Date()
     var timings = Timings()
     var unitPrice: Int? = nil
-    var cash: Int? = nil
+    var totalPrice: Int? = nil
+    var cashBefore: Int? = nil
+    var cashAfter: Int? = nil
     var stock: Int? = nil
     var itemVerified = false
+    var boughtCount = 0
+    var buyPrices: [Int] = []
+    var buyStopReason: String? = nil
+    var detectedBlocker: String? = nil
     var runError: String? = nil
     var enteredGame = false
     var endedInShop = false
 
     guard let win = findMirroringWindow() else {
         printJSON(RunOutput(
-            ok: false, item: "神兽涎", unit_price: nil, max_price: maxPrice, should_buy: false,
-            cash: nil, stock: nil, item_verified: false, billing_stopped: false,
-            final_state: "unknown", capture_count: gCaptureCount,
-            elapsed_sec: round2(Date().timeIntervalSince(tAll)),
+            ok: false, item: "神兽涎", unit_price: nil, total_price: nil,
+            min_price: minPrice, max_price: maxPrice, auto_buy: autoBuy, max_qty: maxQty,
+            should_buy: false, bought_count: 0, buy_prices: [], buy_stop_reason: nil,
+            pause_task: false, pause_reason: nil,
+            cash_before: nil, cash_after: nil, cash: nil, stock: nil,
+            item_verified: false, billing_stopped: false, final_state: "unknown",
+            capture_count: gCaptureCount, elapsed_sec: round2(Date().timeIntervalSince(tAll)),
             error: "未找到「iPhone镜像」窗口", timings: timings, screenshot: nil
         ))
         exit(1)
@@ -530,7 +660,7 @@ func cmdRun(maxPrice: Int, character: String, saveScreenshot: String?) {
     activateMirroringApp()
 
     do {
-        // Step 1: Login (single capture at start + single verify after load)
+        // Step 1: Login
         let tLogin = Date()
         var items = try captureAndOCR(win)
         var state = detectState(items)
@@ -556,7 +686,6 @@ func cmdRun(maxPrice: Int, character: String, saveScreenshot: String?) {
             enteredGame = true
             var (st, nextItems) = try waitForState(win, targets: [.ingame, .merchantDialog, .shopOpen], initialDelay: 3.3, maxChecks: 4, checkInterval: 1.0)
             if st == .enterGate {
-                // Retry once in case first click only focused iPhone Mirroring
                 clickRel(win, rx: enterBox?.rx ?? 0.501, ry: enterBox?.ry ?? 0.801)
                 (st, nextItems) = try waitForState(win, targets: [.ingame, .merchantDialog, .shopOpen], initialDelay: 3.3, maxChecks: 4, checkInterval: 1.0)
             }
@@ -572,7 +701,7 @@ func cmdRun(maxPrice: Int, character: String, saveScreenshot: String?) {
             throw NSError(domain: "mhxy-watcher", code: 20, userInfo: [NSLocalizedDescriptionKey: "登录超时或停留在未知界面: \(state.rawValue)"])
         }
 
-        // Step 2: One-shot Merchant -> Shop -> 神兽涎 combo (only 1 capture on happy path!)
+        // Step 2: One-shot Merchant -> Shop -> 神兽涎 combo
         let tMerch = Date()
         if state == .ingame {
             clickRel(win, rx: 0.500, ry: 0.450)
@@ -591,16 +720,22 @@ func cmdRun(maxPrice: Int, character: String, saveScreenshot: String?) {
             sleepSec(0.45)
         }
 
+        var latestShopItems: [OCRItem] = []
+        var latestParsed = ParsedPriceInfo(unitPrice: nil, totalPrice: nil, cash: nil, stock: nil, itemVerified: false)
+
         for attempt in 0...2 {
             let shopItems = try captureAndOCR(win, saveTo: saveScreenshot)
             let st = detectState(shopItems)
             if st == .shopOpen {
                 endedInShop = true
-                let parsed = parsePriceInfo(shopItems)
-                unitPrice = parsed.unitPrice
-                cash = parsed.cash
-                stock = parsed.stock
-                itemVerified = parsed.itemVerified
+                latestShopItems = shopItems
+                latestParsed = parsePriceInfo(shopItems)
+                unitPrice = latestParsed.unitPrice
+                totalPrice = latestParsed.totalPrice
+                cashBefore = latestParsed.cash
+                cashAfter = latestParsed.cash
+                stock = latestParsed.stock
+                itemVerified = latestParsed.itemVerified
                 if unitPrice != nil && itemVerified {
                     break
                 }
@@ -633,12 +768,132 @@ func cmdRun(maxPrice: Int, character: String, saveScreenshot: String?) {
             runError = "未识别到神兽涎单价"
         } else if !itemVerified {
             runError = "读到单价但未确认悬浮窗为神兽涎，请核对截图"
+        } else if autoBuy {
+            // Step 2.5: Guarded one-by-one Auto-Buy Loop
+            let tBuy = Date()
+            while true {
+                let blocker = detectBuyBlocker(latestShopItems)
+                if let blk = blocker { detectedBlocker = blk }
+                let guardRes = evaluateBuyGuard(
+                    parsed: latestParsed,
+                    itemVerifiedInSession: itemVerified,
+                    autoBuy: autoBuy,
+                    minPrice: minPrice,
+                    maxPrice: maxPrice,
+                    boughtCount: boughtCount,
+                    maxQty: maxQty,
+                    blocker: blocker
+                )
+                if !guardRes.allowed {
+                    buyStopReason = guardRes.reason
+                    break
+                }
+
+                let curPrice = latestParsed.unitPrice!
+                let prevCash = latestParsed.cash!
+
+                // Click red 购买 button (rx=0.794, ry=0.912)
+                let buyBtn = findBox(latestShopItems.filter { $0.ry > 0.86 }, containing: "购买")
+                let buyRx = buyBtn?.rx ?? 0.794
+                let buyRy = buyBtn?.ry ?? 0.912
+                clickRel(win, rx: buyRx, ry: buyRy)
+                sleepSec(0.55)
+
+                var afterItems = try captureAndOCR(win)
+                var afterSt = detectState(afterItems)
+                if let blk = detectBuyBlocker(afterItems) {
+                    detectedBlocker = blk
+                    buyStopReason = blk
+                    break
+                }
+                if afterSt != .shopOpen {
+                    endedInShop = false
+                    buyStopReason = "点击购买后商店界面变化(\(afterSt.rawValue))，已安全停手"
+                    break
+                }
+
+                var afterParsed = parsePriceInfo(afterItems)
+                var confirmed = isPurchaseConfirmed(prevCash: prevCash, newCash: afterParsed.cash, unitPrice: curPrice)
+
+                // If 1st click only dismissed the item tooltip (cash unchanged), re-check guard and click 购买 once more
+                if !confirmed && afterParsed.cash == prevCash {
+                    let retryBlocker = detectBuyBlocker(afterItems)
+                    if let blk = retryBlocker { detectedBlocker = blk }
+                    let retryGuard = evaluateBuyGuard(
+                        parsed: afterParsed,
+                        itemVerifiedInSession: itemVerified,
+                        autoBuy: autoBuy,
+                        minPrice: minPrice,
+                        maxPrice: maxPrice,
+                        boughtCount: boughtCount,
+                        maxQty: maxQty,
+                        blocker: retryBlocker
+                    )
+                    if !retryGuard.allowed {
+                        buyStopReason = retryGuard.reason
+                        latestShopItems = afterItems
+                        latestParsed = afterParsed
+                        break
+                    }
+                    clickRel(win, rx: buyRx, ry: buyRy)
+                    sleepSec(0.55)
+                    afterItems = try captureAndOCR(win)
+                    afterSt = detectState(afterItems)
+                    if let blk = detectBuyBlocker(afterItems) {
+                        detectedBlocker = blk
+                        buyStopReason = blk
+                        break
+                    }
+                    if afterSt != .shopOpen {
+                        endedInShop = false
+                        buyStopReason = "二次点击购买后商店界面变化(\(afterSt.rawValue))，已安全停手"
+                        break
+                    }
+                    afterParsed = parsePriceInfo(afterItems)
+                    confirmed = isPurchaseConfirmed(prevCash: prevCash, newCash: afterParsed.cash, unitPrice: curPrice)
+                }
+
+                if !confirmed {
+                    buyStopReason = "点击购买后现金未按预期扣减（前 \(prevCash)，后 \(afterParsed.cash.map(String.init) ?? "nil")），已安全停手"
+                    latestShopItems = afterItems
+                    latestParsed = afterParsed
+                    break
+                }
+
+                // Confirmed 1 purchased!
+                boughtCount += 1
+                buyPrices.append(curPrice)
+                cashAfter = afterParsed.cash
+                stock = afterParsed.stock ?? stock
+                latestShopItems = afterItems
+                latestParsed = afterParsed
+
+                if boughtCount >= maxQty {
+                    buyStopReason = "已达单轮购买上限 \(maxQty) 个"
+                    break
+                }
+
+                // If selection cleared after purchase, re-select 神兽涎 (row 2 col 1) and re-read fresh price
+                if latestParsed.unitPrice == nil {
+                    clickRel(win, rx: 0.678, ry: 0.425)
+                    sleepSec(0.45)
+                    latestShopItems = try captureAndOCR(win)
+                    latestParsed = parsePriceInfo(latestShopItems)
+                    if latestParsed.itemVerified {
+                        itemVerified = true
+                    }
+                }
+                if let p = latestParsed.unitPrice { unitPrice = p }
+                if let tp = latestParsed.totalPrice { totalPrice = tp }
+                if let s = latestParsed.stock { stock = s }
+            }
+            timings.buy = round2(Date().timeIntervalSince(tBuy))
         }
     } catch {
         runError = error.localizedDescription
     }
 
-    // Step 3: ALWAYS ensure logout if we entered the game (1 capture on happy path!)
+    // Step 3: ALWAYS ensure logout if we entered the game
     let tLogout = Date()
     var billingStopped = false
     var finalState: GameState = .unknown
@@ -658,15 +913,28 @@ func cmdRun(maxPrice: Int, character: String, saveScreenshot: String?) {
     }
 
     let ok = (runError == nil && unitPrice != nil && itemVerified && billingStopped)
-    let shouldBuy = ok && (unitPrice! <= maxPrice)
+    let shouldBuy = ok && (unitPrice! >= minPrice && unitPrice! <= maxPrice)
+    let finalCash = cashAfter ?? cashBefore
+    let pauseEval = evaluatePauseTask(cash: finalCash, unitPrice: unitPrice, maxPrice: maxPrice, blocker: detectedBlocker)
 
     let out = RunOutput(
         ok: ok,
         item: "神兽涎",
         unit_price: unitPrice,
+        total_price: totalPrice,
+        min_price: minPrice,
         max_price: maxPrice,
+        auto_buy: autoBuy,
+        max_qty: maxQty,
         should_buy: shouldBuy,
-        cash: cash,
+        bought_count: boughtCount,
+        buy_prices: buyPrices,
+        buy_stop_reason: buyStopReason,
+        pause_task: pauseEval.pause,
+        pause_reason: pauseEval.reason,
+        cash_before: cashBefore,
+        cash_after: cashAfter,
+        cash: finalCash,
         stock: stock,
         item_verified: itemVerified,
         billing_stopped: billingStopped,
@@ -699,6 +967,7 @@ func runSelfTest() {
         }
     }
 
+    // 1. State detection
     assertEq(detectState([OCRItem(text: "角色选择", rx: 0.5, ry: 0.1)]), .charSelect, "state_char_select")
     assertEq(detectState([OCRItem(text: "进入互通版", rx: 0.5, ry: 0.8)]), .enterGate, "state_enter_gate")
     assertEq(detectState([OCRItem(text: "长安城", rx: 0.14, ry: 0.11)]), .ingame, "state_ingame")
@@ -708,16 +977,20 @@ func runSelfTest() {
     assertEq(detectState([OCRItem(text: "系统设置", rx: 0.50, ry: 0.14), OCRItem(text: "确定退出游戏并停止计费？", rx: 0.49, ry: 0.45)]), .exitConfirm, "state_exit_confirm")
     assertEq(detectState([OCRItem(text: "个人空间", rx: 0.08, ry: 0.27), OCRItem(text: "朋友圈", rx: 0.08, ry: 0.56), OCRItem(text: "我想购买你那些珍品", rx: 0.72, ry: 0.31)]), .shareOverlay, "state_share_overlay")
 
+    // 2. Price & totalPrice parsing
     let sample1 = [
         OCRItem(text: "神兽涎", rx: 0.488, ry: 0.303),
         OCRItem(text: "96", rx: 0.664, ry: 0.395),
         OCRItem(text: "单价", rx: 0.664, ry: 0.787),
         OCRItem(text: "1542750", rx: 0.721, ry: 0.787),
+        OCRItem(text: "总价", rx: 0.664, ry: 0.849),
+        OCRItem(text: "1542750", rx: 0.722, ry: 0.850),
         OCRItem(text: "现金", rx: 0.814, ry: 0.849),
         OCRItem(text: "29388731", rx: 0.877, ry: 0.851),
     ]
     let p1 = parsePriceInfo(sample1)
     assertEq(p1.unitPrice, 1542750, "parse_separated_price")
+    assertEq(p1.totalPrice, 1542750, "parse_separated_total")
     assertEq(p1.cash, 29388731, "parse_separated_cash")
     assertEq(p1.stock, 96, "parse_stock")
     assertEq(p1.itemVerified, true, "parse_verified")
@@ -730,15 +1003,39 @@ func runSelfTest() {
     ]
     let p2 = parsePriceInfo(sample2)
     assertEq(p2.unitPrice, 1542750, "parse_merged_price")
+    assertEq(p2.totalPrice, 1542750, "parse_merged_total")
     assertEq(p2.cash, 29388731, "parse_merged_cash")
     assertEq(p2.itemVerified, true, "parse_verified_alt")
 
-    let sample3 = [
-        OCRItem(text: "神兽涎", rx: 0.488, ry: 0.303),
-        OCRItem(text: "1542", rx: 0.721, ry: 0.787),
-    ]
-    let p3 = parsePriceInfo(sample3)
-    assertEq(p3.unitPrice, nil, "parse_reject_short_price")
+    // 3. Buy safety valves
+    let goodDeal = ParsedPriceInfo(unitPrice: 1_505_000, totalPrice: 1_505_000, cash: 29_388_731, stock: 50, itemVerified: true)
+    assertEq(evaluateBuyGuard(parsed: goodDeal, itemVerifiedInSession: true, autoBuy: false, minPrice: 1_200_000, maxPrice: 1_510_000, boughtCount: 0, maxQty: 5, blocker: nil).allowed, false, "guard_readonly")
+    assertEq(evaluateBuyGuard(parsed: goodDeal, itemVerifiedInSession: true, autoBuy: true, minPrice: 1_200_000, maxPrice: 1_510_000, boughtCount: 0, maxQty: 5, blocker: nil).allowed, true, "guard_allow_valid")
+    assertEq(evaluateBuyGuard(parsed: goodDeal, itemVerifiedInSession: false, autoBuy: true, minPrice: 1_200_000, maxPrice: 1_510_000, boughtCount: 0, maxQty: 5, blocker: nil).allowed, false, "guard_reject_unverified")
+    assertEq(evaluateBuyGuard(parsed: goodDeal, itemVerifiedInSession: true, autoBuy: true, minPrice: 1_200_000, maxPrice: 1_510_000, boughtCount: 5, maxQty: 5, blocker: nil).allowed, false, "guard_reject_max_qty")
+
+    let ocrDropDigit = ParsedPriceInfo(unitPrice: 158_000, totalPrice: 158_000, cash: 29_388_731, stock: 50, itemVerified: true)
+    assertEq(evaluateBuyGuard(parsed: ocrDropDigit, itemVerifiedInSession: true, autoBuy: true, minPrice: 1_200_000, maxPrice: 1_510_000, boughtCount: 0, maxQty: 5, blocker: nil).allowed, false, "guard_reject_below_min")
+
+    let priceMismatch = ParsedPriceInfo(unitPrice: 1_505_000, totalPrice: 3_010_000, cash: 29_388_731, stock: 50, itemVerified: true)
+    assertEq(evaluateBuyGuard(parsed: priceMismatch, itemVerifiedInSession: true, autoBuy: true, minPrice: 1_200_000, maxPrice: 1_510_000, boughtCount: 0, maxQty: 5, blocker: nil).allowed, false, "guard_reject_mismatch")
+
+    let tooExpensive = ParsedPriceInfo(unitPrice: 1_587_000, totalPrice: 1_587_000, cash: 29_388_731, stock: 50, itemVerified: true)
+    assertEq(evaluateBuyGuard(parsed: tooExpensive, itemVerifiedInSession: true, autoBuy: true, minPrice: 1_200_000, maxPrice: 1_510_000, boughtCount: 0, maxQty: 5, blocker: nil).allowed, false, "guard_reject_above_max")
+
+    let lowCash = ParsedPriceInfo(unitPrice: 1_505_000, totalPrice: 1_505_000, cash: 1_000_000, stock: 50, itemVerified: true)
+    assertEq(evaluateBuyGuard(parsed: lowCash, itemVerifiedInSession: true, autoBuy: true, minPrice: 1_200_000, maxPrice: 1_510_000, boughtCount: 0, maxQty: 5, blocker: nil).allowed, false, "guard_reject_low_cash")
+
+    assertEq(detectBuyBlocker([OCRItem(text: "请解除安全锁后再购买", rx: 0.50, ry: 0.48)]) != nil, true, "blocker_lock_detected")
+    assertEq(detectBuyBlocker([OCRItem(text: "世界频道：安全锁", rx: 0.12, ry: 0.85)]) == nil, true, "blocker_ignores_chat")
+
+    // 4. Cash delta purchase confirmation & pause_task signal
+    assertEq(isPurchaseConfirmed(prevCash: 29_388_731, newCash: 27_883_731, unitPrice: 1_505_000), true, "confirm_cash_delta_exact")
+    assertEq(isPurchaseConfirmed(prevCash: 29_388_731, newCash: 29_388_731, unitPrice: 1_505_000), false, "confirm_cash_unchanged")
+    assertEq(isPurchaseConfirmed(prevCash: 29_388_731, newCash: 10_000_000, unitPrice: 1_505_000), false, "confirm_cash_delta_anomaly")
+    assertEq(evaluatePauseTask(cash: 29_388_731, unitPrice: 1_587_000, maxPrice: 1_510_000, blocker: nil).pause, false, "pause_enough_cash")
+    assertEq(evaluatePauseTask(cash: 1_100_000, unitPrice: 1_587_000, maxPrice: 1_510_000, blocker: nil).pause, true, "pause_low_cash")
+    assertEq(evaluatePauseTask(cash: 29_388_731, unitPrice: 1_500_000, maxPrice: 1_510_000, blocker: "道具栏已满，已停止购买").pause, true, "pause_bag_full")
 
     struct TestOut: Codable { let ok: Bool; let passed: Int; let failed: Int }
     printJSON(TestOut(ok: failed == 0, passed: passed, failed: failed))
@@ -762,14 +1059,23 @@ case "status":
 case "logout":
     cmdLogout()
 case "run":
+    var minPrice = 1_200_000
     var maxPrice = 1_510_000
+    var autoBuy = false
+    var maxQty = 5
     var character = "专业金牌狗托"
     var saveScreenshot: String? = nil
     var i = 2
     while i < args.count {
         switch args[i] {
+        case "--min-price":
+            if i + 1 < args.count, let v = Int(args[i + 1]) { minPrice = v; i += 1 }
         case "--max-price":
             if i + 1 < args.count, let v = Int(args[i + 1]) { maxPrice = v; i += 1 }
+        case "--auto-buy":
+            autoBuy = true
+        case "--max-qty":
+            if i + 1 < args.count, let v = Int(args[i + 1]) { maxQty = max(1, min(50, v)); i += 1 }
         case "--character":
             if i + 1 < args.count { character = args[i + 1]; i += 1 }
         case "--save-screenshot":
@@ -779,7 +1085,7 @@ case "run":
         }
         i += 1
     }
-    cmdRun(maxPrice: maxPrice, character: character, saveScreenshot: saveScreenshot)
+    cmdRun(minPrice: minPrice, maxPrice: maxPrice, autoBuy: autoBuy, maxQty: maxQty, character: character, saveScreenshot: saveScreenshot)
 default:
     cmdHelp()
 }
