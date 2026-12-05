@@ -1285,13 +1285,17 @@ func cmdWatchLoop(minPrice: Int, maxPrice: Int, autoBuy: Bool, maxQty: Int, lead
 
         logErr("run result: \(out.report_text)")
 
-        // Notifications on key events
+        // Notifications on key events (sound for buy/pause/error, silent banner for normal skips so user sees next scheduled jump)
         if !out.billing_stopped {
             sendMacNotification(title: "🚨 梦幻西游未确认停计费", body: out.report_text, sound: true)
         } else if out.pause_task {
             sendMacNotification(title: "⏸️ 神兽涎任务已暂停（需处理）", body: out.pause_reason ?? out.report_text, sound: true)
         } else if out.bought_count > 0 {
             sendMacNotification(title: "🎉 抢到 \(out.bought_count) 个神兽涎！", body: out.report_text, sound: true)
+        } else if out.ok {
+            sendMacNotification(title: "👀 神兽涎查价完成（已自动跳表）", body: out.report_text, sound: false)
+        } else {
+            sendMacNotification(title: "⚠️ 神兽涎本轮跳过", body: out.report_text, sound: false)
         }
 
         if out.pause_task || out.skipped_due_to_pause {
@@ -1637,10 +1641,13 @@ func cmdRun(minPrice: Int, maxPrice: Int, autoBuy: Bool, maxQty: Int, leadSec: I
 
         guard state == .ingame || state == .merchantDialog || state == .shopOpen else {
             if let cg = gLastCapturedCG { saveCGImagePNG(cg, to: lastErrorImageURL().path) }
-            throw NSError(domain: "mhxy-watcher", code: 20, userInfo: [NSLocalizedDescriptionKey: "登录超时或停留在未知界面: \(state.rawValue)（现场图已留存至 last_error.png）"])
+            let detail = (!enteredGame && state == .unknown)
+                ? "iPhone镜像当前不在梦幻西游界面（可能切到了将军令或其他App），本轮未登录"
+                : "登录超时或停留在未知界面: \(state.rawValue)"
+            throw NSError(domain: "mhxy-watcher", code: 20, userInfo: [NSLocalizedDescriptionKey: "\(detail)（现场图已留存至 last_error.png）"])
         }
 
-        // Step 2: Strict state-gated Merchant -> Shop -> 神兽涎 (ZERO blind clicks on open map so character NEVER walks away!)
+        // Step 2: Strict state-gated Merchant -> Shop -> 神兽涎 (ZERO blind clicks; patient waits absorb UI lag!)
         let tMerch = Date()
         if state == .ingame {
             if let coords = parseChanganCoords(items), !isNearGemMerchant(coords) {
@@ -1648,12 +1655,12 @@ func cmdRun(minPrice: Int, maxPrice: Int, autoBuy: Bool, maxQty: Int, leadSec: I
                 detectedBlocker = "角色当前坐标(\(coords.x),\(coords.y))已偏离宝石商人(499,140)，请走回宝石商人旁后执行 resume"
                 throw NSError(domain: "mhxy-watcher", code: 22, userInfo: [NSLocalizedDescriptionKey: detectedBlocker!])
             }
-            // Click Gem Merchant NPC and VERIFY merchantDialog opened before clicking any dialog option!
+            // Click Gem Merchant NPC and patiently wait up to ~2.8s (retrying once if needed) so UI lag never skips it
             clickRel(win, rx: 0.500, ry: 0.450)
-            var (st, nextItems) = try waitForState(win, targets: [.merchantDialog, .shopOpen], initialDelay: 0.70, maxChecks: 2, checkInterval: 0.45)
+            var (st, nextItems) = try waitForState(win, targets: [.merchantDialog, .shopOpen], initialDelay: 0.75, maxChecks: 4, checkInterval: 0.55)
             if st == .ingame {
                 clickRel(win, rx: 0.500, ry: 0.480)
-                (st, nextItems) = try waitForState(win, targets: [.merchantDialog, .shopOpen], initialDelay: 0.70, maxChecks: 2, checkInterval: 0.45)
+                (st, nextItems) = try waitForState(win, targets: [.merchantDialog, .shopOpen], initialDelay: 0.75, maxChecks: 4, checkInterval: 0.55)
             }
             state = st
             items = nextItems
@@ -1667,12 +1674,12 @@ func cmdRun(minPrice: Int, maxPrice: Int, autoBuy: Bool, maxQty: Int, leadSec: I
                 logErr(String(format: "at merchant dialog early; waiting %.1fs until :x0:12 before opening shop to avoid stale price cache", preShopWait))
                 sleepSec(preShopWait)
             }
-            // Click left half of "我想购买你那些珍品" and VERIFY shopOpen before clicking 神兽涎!
+            // Click left half of "我想购买你那些珍品" and patiently wait up to ~2.8s for shopOpen
             clickRel(win, rx: 0.760, ry: 0.268)
-            var (st, nextItems) = try waitForState(win, targets: [.shopOpen], initialDelay: 0.65, maxChecks: 2, checkInterval: 0.45)
+            var (st, nextItems) = try waitForState(win, targets: [.shopOpen], initialDelay: 0.70, maxChecks: 4, checkInterval: 0.55)
             if st == .merchantDialog {
                 clickRel(win, rx: 0.760, ry: 0.268)
-                (st, nextItems) = try waitForState(win, targets: [.shopOpen], initialDelay: 0.65, maxChecks: 2, checkInterval: 0.45)
+                (st, nextItems) = try waitForState(win, targets: [.shopOpen], initialDelay: 0.70, maxChecks: 4, checkInterval: 0.55)
             }
             state = st
             items = nextItems
@@ -1856,8 +1863,9 @@ func cmdRun(minPrice: Int, maxPrice: Int, autoBuy: Bool, maxQty: Int, leadSec: I
         finalState = res.finalState
     } else if let items = try? captureAndOCR(win) {
         finalState = detectState(items)
-        // If we never entered the game (e.g. charSelect, enterGate, or mirrorDisconnected), billing was never started!
-        billingStopped = (finalState == .charSelect || finalState == .enterGate || finalState == .mirrorDisconnected)
+        // We never clicked Login and aren't in any active in-game screen -> billing was never started!
+        let inGameStates: Set<GameState> = [.ingame, .merchantDialog, .shopOpen, .sysMenu, .exitConfirm]
+        billingStopped = !inGameStates.contains(finalState)
     }
     timings.logout = round2(Date().timeIntervalSince(tLogout))
 
