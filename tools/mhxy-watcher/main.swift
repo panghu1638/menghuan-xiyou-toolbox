@@ -588,12 +588,24 @@ func nextRefreshTickAfter(_ now: Date) -> Date {
     return blockTick.addingTimeInterval(600)
 }
 
-func preLoginWaitSeconds(now: Date, alignRefresh: Bool) -> Double {
+func preLoginWaitSeconds(now: Date, alignRefresh: Bool, leadSec: Int = 12) -> Double {
     guard alignRefresh else { return 0 }
     let nextTick = nextRefreshTickAfter(now)
     let delta = nextTick.timeIntervalSince(now)
-    if delta > 5.0 && delta <= 125.0 {
-        return delta - 5.0
+    let lead = Double(max(5, min(60, leadSec)))
+    if delta > lead && delta <= 125.0 {
+        return delta - lead
+    }
+    return 0
+}
+
+/// If we arrived at the shop slightly before the :x0:10 refresh (within 20s before tick),
+/// wait until :x0:11 before clicking 神兽涎 so we always read the post-refresh price.
+func shopWaitForRefreshSeconds(now: Date) -> Double {
+    let nextTick = nextRefreshTickAfter(now)
+    let delta = nextTick.timeIntervalSince(now)
+    if delta > 0 && delta <= 25.0 {
+        return delta + 1.0
     }
     return 0
 }
@@ -619,15 +631,17 @@ func computeScheduleSuggestion(
     boughtCount: Int,
     pauseTask: Bool,
     ok: Bool,
-    decayPer10Min: Int = 7_500
+    decayPer10Min: Int = 7_500,
+    leadSec: Int = 12
 ) -> ScheduleSuggestion {
+    let lead = Double(max(5, min(60, leadSec)))
     if pauseTask {
         return ScheduleSuggestion(intervalMin: nil, checkAt: nil, refreshAt: nil, targetRefreshDate: nil, exactLoginDate: nil)
     }
     if !ok || unitPrice == nil {
         // Align error retry to the next :x0:10 refresh tick (instead of arbitrary +10m drift)
         let nextTick = nextRefreshTickAfter(now)
-        let exactLogin = nextTick.addingTimeInterval(-5.0)
+        let exactLogin = nextTick.addingTimeInterval(-lead)
         let rawWake = nextTick.addingTimeInterval(-60.0)
         let wake = rawWake > now.addingTimeInterval(30.0) ? rawWake : nextTick
         let mins = max(1, Int((wake.timeIntervalSince(now) / 60.0).rounded()))
@@ -636,7 +650,7 @@ func computeScheduleSuggestion(
             checkAt: formatClockHM(wake),
             refreshAt: formatClockHMS(nextTick),
             targetRefreshDate: nextTick,
-            exactLoginDate: exactLogin > now.addingTimeInterval(15.0) ? exactLogin : nextTick.addingTimeInterval(595.0)
+            exactLoginDate: exactLogin > now.addingTimeInterval(15.0) ? exactLogin : nextTick.addingTimeInterval(600.0 - lead)
         )
     }
     let gap = unitPrice! - maxPrice
@@ -647,7 +661,7 @@ func computeScheduleSuggestion(
     let ticks = min(24, max(1, Int(ceil(Double(gap) / Double(max(1, decayPer10Min))))))
     let firstTick = nextRefreshTickAfter(now)
     let targetRefresh = firstTick.addingTimeInterval(Double(ticks - 1) * 600.0)
-    let exactLogin = targetRefresh.addingTimeInterval(-5.0)
+    let exactLogin = targetRefresh.addingTimeInterval(-lead)
     let rawWake = targetRefresh.addingTimeInterval(-60.0)
     let wake = rawWake > now.addingTimeInterval(30.0) ? rawWake : targetRefresh
     let mins = max(1, Int((wake.timeIntervalSince(now) / 60.0).rounded()))
@@ -1002,7 +1016,7 @@ func stopExistingWatchDaemon() -> Bool {
     return true
 }
 
-func cmdWatchStart(minPrice: Int, maxPrice: Int, autoBuy: Bool, maxQty: Int, character: String, immediate: Bool) {
+func cmdWatchStart(minPrice: Int, maxPrice: Int, autoBuy: Bool, maxQty: Int, leadSec: Int, character: String, immediate: Bool) {
     let st = loadState()
     if st.paused {
         printJSON(WatchControlOutput(
@@ -1024,6 +1038,7 @@ func cmdWatchStart(minPrice: Int, maxPrice: Int, autoBuy: Bool, maxQty: Int, cha
         "--min-price", "\(minPrice)",
         "--max-price", "\(maxPrice)",
         "--max-qty", "\(maxQty)",
+        "--lead-sec", "\(leadSec)",
         "--character", character,
     ]
     if autoBuy { loopArgs.append("--auto-buy") }
@@ -1142,7 +1157,7 @@ func cmdWatchStatus() {
 
 var gShouldStopLoop = false
 
-func invokeChildRun(exe: String, minPrice: Int, maxPrice: Int, autoBuy: Bool, maxQty: Int, character: String) -> RunOutput? {
+func invokeChildRun(exe: String, minPrice: Int, maxPrice: Int, autoBuy: Bool, maxQty: Int, leadSec: Int, character: String) -> RunOutput? {
     let p = Process()
     p.executableURL = URL(fileURLWithPath: exe)
     var args = [
@@ -1150,6 +1165,7 @@ func invokeChildRun(exe: String, minPrice: Int, maxPrice: Int, autoBuy: Bool, ma
         "--min-price", "\(minPrice)",
         "--max-price", "\(maxPrice)",
         "--max-qty", "\(maxQty)",
+        "--lead-sec", "\(leadSec)",
         "--character", character,
         "--no-align-refresh",
     ]
@@ -1176,7 +1192,7 @@ func invokeChildRun(exe: String, minPrice: Int, maxPrice: Int, autoBuy: Bool, ma
     return decoded
 }
 
-func cmdWatchLoop(minPrice: Int, maxPrice: Int, autoBuy: Bool, maxQty: Int, character: String, immediate: Bool) {
+func cmdWatchLoop(minPrice: Int, maxPrice: Int, autoBuy: Bool, maxQty: Int, leadSec: Int, character: String, immediate: Bool) {
     let myPid = getpid()
     try? FileManager.default.createDirectory(at: dataDirURL(), withIntermediateDirectories: true)
     try? "\(myPid)\n".write(to: watchPidFileURL(), atomically: true, encoding: .utf8)
@@ -1213,18 +1229,17 @@ func cmdWatchLoop(minPrice: Int, maxPrice: Int, autoBuy: Bool, maxQty: Int, char
        let lastRunDate = ISO8601DateFormatter().date(from: lastRunStr),
        Date().timeIntervalSince(lastRunDate) < 3600,
        let lp = initState.last_price {
-        // Compute from the last known price + 1350 safety if needed? Use exact last_price from state.json
-        let sched = computeScheduleSuggestion(now: lastRunDate, unitPrice: lp, maxPrice: maxPrice, boughtCount: 0, pauseTask: false, ok: true)
+        let sched = computeScheduleSuggestion(now: lastRunDate, unitPrice: lp, maxPrice: maxPrice, boughtCount: 0, pauseTask: false, ok: true, leadSec: leadSec)
         if let loginDt = sched.exactLoginDate, loginDt > Date() {
             nextLoginDate = loginDt
             nextRefreshStr = sched.refreshAt
             ws.next_login_at = formatClockHMS(loginDt)
             ws.next_refresh_at = nextRefreshStr
-            ws.last_event = "已衔接上轮价 \(formatNum(lp))，精准待命至 \(formatClockHMS(loginDt))"
+            ws.last_event = "已衔接上轮价 \(formatNum(lp))，待命至 \(formatClockHMS(loginDt))（提前 \(leadSec) 秒）"
         }
     }
     saveWatchStatusFile(ws)
-    logErr("watch-loop started pid=\(myPid), autoBuy=\(autoBuy), range=\(minPrice)...\(maxPrice), maxQty=\(maxQty), nextLogin=\(formatClockHMS(nextLoginDate))")
+    logErr("watch-loop started pid=\(myPid), autoBuy=\(autoBuy), range=\(minPrice)...\(maxPrice), maxQty=\(maxQty), leadSec=\(leadSec), nextLogin=\(formatClockHMS(nextLoginDate))")
 
     while !gShouldStopLoop {
         // Precision wall-clock sleep loop (checks every 0.5s, resilient to clock drift & pause signal)
@@ -1255,7 +1270,7 @@ func cmdWatchLoop(minPrice: Int, maxPrice: Int, autoBuy: Bool, maxQty: Int, char
         saveWatchStatusFile(ws)
         logErr("woke up on schedule, executing mhxy-watcher run...")
 
-        let res = invokeChildRun(exe: resolvedExe, minPrice: minPrice, maxPrice: maxPrice, autoBuy: autoBuy, maxQty: maxQty, character: character)
+        let res = invokeChildRun(exe: resolvedExe, minPrice: minPrice, maxPrice: maxPrice, autoBuy: autoBuy, maxQty: maxQty, leadSec: leadSec, character: character)
         if gShouldStopLoop { break }
 
         guard let out = res else {
@@ -1298,7 +1313,8 @@ func cmdWatchLoop(minPrice: Int, maxPrice: Int, autoBuy: Bool, maxQty: Int, char
             maxPrice: maxPrice,
             boughtCount: out.bought_count,
             pauseTask: false,
-            ok: out.ok
+            ok: out.ok,
+            leadSec: leadSec
         )
         nextLoginDate = nextSched.exactLoginDate ?? Date().addingTimeInterval(Double(nextSched.intervalMin ?? 10) * 60.0)
         ws.next_login_at = formatClockHMS(nextLoginDate)
@@ -1326,8 +1342,8 @@ func cmdHelp() {
 
     用法:
       mhxy-watcher watch-start [选项]
-          启动 Mac 本机精准后台值守（误差 < 1 秒，自动在目标 :x0:10 刷新前 5 秒登录，绕开云端定时 2~6 分钟漂移）。
-          选项: --auto-buy --max-price 1510000 --min-price 1500000 --max-qty 10 --immediate
+          启动 Mac 本机定时值守（自动在目标 :x0:10 刷新前 --lead-sec 秒登录，默认提前 12 秒，绕开云端漂移）。
+          选项: --auto-buy --max-price 1510000 --min-price 1500000 --max-qty 10 --lead-sec 12 --immediate
       mhxy-watcher watch-status
           查看本机精准值守运行状态、下次精准登录时间与最近一轮结果。
       mhxy-watcher watch-stop
@@ -1486,7 +1502,7 @@ func cmdLogout() {
     exit(stopped ? 0 : 2)
 }
 
-func cmdRun(minPrice: Int, maxPrice: Int, autoBuy: Bool, maxQty: Int, character: String, alignRefresh: Bool, force: Bool, saveScreenshot: String?) {
+func cmdRun(minPrice: Int, maxPrice: Int, autoBuy: Bool, maxQty: Int, leadSec: Int, character: String, alignRefresh: Bool, force: Bool, saveScreenshot: String?) {
     let tAll = Date()
     var timings = Timings()
     var persisted = loadState()
@@ -1583,9 +1599,9 @@ func cmdRun(minPrice: Int, maxPrice: Int, autoBuy: Bool, maxQty: Int, character:
         }
 
         if state == .charSelect || state == .enterGate {
-            let waitSec = preLoginWaitSeconds(now: Date(), alignRefresh: alignRefresh)
+            let waitSec = preLoginWaitSeconds(now: Date(), alignRefresh: alignRefresh, leadSec: leadSec)
             if waitSec > 0.5 {
-                logErr(String(format: "offline align: waiting %.1fs until :x0:05 before login (zero point-card burn)", waitSec))
+                logErr(String(format: "offline align: waiting %.1fs until %ds before :x0:10 refresh", waitSec, leadSec))
                 sleepSec(waitSec)
                 waitedOfflineSec = round2(waitSec)
                 activateMirroringApp()
@@ -1660,6 +1676,11 @@ func cmdRun(minPrice: Int, maxPrice: Int, autoBuy: Bool, maxQty: Int, character:
 
         if state == .shopOpen {
             endedInShop = true
+            let shopWait = shopWaitForRefreshSeconds(now: Date())
+            if shopWait > 0 {
+                logErr(String(format: "arrived at shop early; waiting %.1fs until :x0:11 post-refresh before reading price", shopWait))
+                sleepSec(shopWait)
+            }
             clickRel(win, rx: 0.678, ry: 0.425)
             sleepSec(0.45)
             for attempt in 0...2 {
@@ -1879,7 +1900,7 @@ func cmdRun(minPrice: Int, maxPrice: Int, autoBuy: Bool, maxQty: Int, character:
     saveState(persisted)
 
     let elapsed = round2(Date().timeIntervalSince(tAll))
-    let sched = computeScheduleSuggestion(unitPrice: unitPrice, maxPrice: maxPrice, boughtCount: boughtCount, pauseTask: pauseEval.pause, ok: ok)
+    let sched = computeScheduleSuggestion(unitPrice: unitPrice, maxPrice: maxPrice, boughtCount: boughtCount, pauseTask: pauseEval.pause, ok: ok, leadSec: leadSec)
     let report = buildReportText(
         ok: ok, skippedDueToPause: false, unitPrice: unitPrice, priceDelta: priceDelta,
         maxPrice: maxPrice, boughtCount: boughtCount, buyPrices: buyPrices, cash: finalCash,
@@ -2038,19 +2059,19 @@ func runSelfTest() {
     assertEq(evaluatePauseTask(cash: 29_388_731, unitPrice: 1_500_000, minPrice: 1_500_000, maxPrice: 1_510_000, blocker: "道具栏已满，已停止购买").pause, true, "pause_bag_full")
     assertEq(evaluatePauseTask(cash: 29_388_731, unitPrice: nil, minPrice: 1_500_000, maxPrice: 1_510_000, blocker: nil, consecutiveErrors: 3).pause, true, "pause_3_errors")
 
-    // 5. Exact :x0:10 refresh tick & precision login date (targetRefresh - 5s)
+    // 5. Exact :x0:10 refresh tick & configurable --lead-sec login date
     let iso = ISO8601DateFormatter()
     let d0232 = iso.date(from: "2026-12-05T02:32:00+08:00")!
-    let s1 = computeScheduleSuggestion(now: d0232, unitPrice: 1_598_700, maxPrice: 1_510_000, boughtCount: 0, pauseTask: false, ok: true)
+    let s1 = computeScheduleSuggestion(now: d0232, unitPrice: 1_598_700, maxPrice: 1_510_000, boughtCount: 0, pauseTask: false, ok: true, leadSec: 12)
     assertEq(s1.refreshAt, "04:30:10", "sched_1598700_refresh_043010")
     assertEq(s1.checkAt, "04:29", "sched_1598700_wake_0429")
-    assertEq(formatClockHMS(s1.exactLoginDate!), "04:30:05", "sched_1598700_login_043005")
+    assertEq(formatClockHMS(s1.exactLoginDate!), "04:29:58", "sched_1598700_login_lead12")
 
     let d123149 = iso.date(from: "2026-12-05T12:31:49+08:00")!
     let postPrice = resolvePostBuyUnitPrice(boughtPrice: 1_509_450, refreshedPrice: 1_510_800)
-    let sPost = computeScheduleSuggestion(now: d123149, unitPrice: postPrice, maxPrice: 1_510_000, boughtCount: 5, pauseTask: false, ok: true)
+    let sPost = computeScheduleSuggestion(now: d123149, unitPrice: postPrice, maxPrice: 1_510_000, boughtCount: 5, pauseTask: false, ok: true, leadSec: 15)
     assertEq(sPost.refreshAt, "12:40:10", "sched_postbuy_1510800_waits_124010")
-    assertEq(formatClockHMS(sPost.exactLoginDate!), "12:40:05", "sched_postbuy_login_124005")
+    assertEq(formatClockHMS(sPost.exactLoginDate!), "12:39:55", "sched_postbuy_login_lead15")
 
     let d051025 = iso.date(from: "2026-12-05T05:10:25+08:00")!
     let s4 = computeScheduleSuggestion(now: d051025, unitPrice: 1_505_000, maxPrice: 1_510_000, boughtCount: 10, pauseTask: false, ok: true)
@@ -2060,9 +2081,11 @@ func runSelfTest() {
     assertEq(s5.intervalMin, nil, "sched_paused_nil")
 
     let d050905 = iso.date(from: "2026-12-05T05:09:05+08:00")!
-    assertEq(Int(preLoginWaitSeconds(now: d050905, alignRefresh: true).rounded()), 60, "prelogin_wait_050905_60s")
-    let d051007 = iso.date(from: "2026-12-05T05:10:07+08:00")!
-    assertEq(Int(preLoginWaitSeconds(now: d051007, alignRefresh: true).rounded()), 0, "prelogin_wait_051007_0s")
+    assertEq(Int(preLoginWaitSeconds(now: d050905, alignRefresh: true, leadSec: 12).rounded()), 53, "prelogin_wait_050905_lead12")
+    let d051005 = iso.date(from: "2026-12-05T05:10:05+08:00")!
+    assertEq(Int(shopWaitForRefreshSeconds(now: d051005).rounded()), 6, "shop_wait_051005_6s")
+    let d051015 = iso.date(from: "2026-12-05T05:10:15+08:00")!
+    assertEq(Int(shopWaitForRefreshSeconds(now: d051015).rounded()), 0, "shop_wait_051015_0s")
 
     struct TestOut: Codable { let ok: Bool; let passed: Int; let failed: Int }
     printJSON(TestOut(ok: failed == 0, passed: passed, failed: failed))
@@ -2071,11 +2094,12 @@ func runSelfTest() {
 
 // MARK: - CLI Entry
 
-func parseCommonRunFlags(_ args: [String], startIndex: Int) -> (minPrice: Int, maxPrice: Int, autoBuy: Bool, maxQty: Int, character: String, alignRefresh: Bool, force: Bool, immediate: Bool, saveScreenshot: String?) {
+func parseCommonRunFlags(_ args: [String], startIndex: Int) -> (minPrice: Int, maxPrice: Int, autoBuy: Bool, maxQty: Int, leadSec: Int, character: String, alignRefresh: Bool, force: Bool, immediate: Bool, saveScreenshot: String?) {
     var minPrice = 1_500_000
     var maxPrice = 1_510_000
     var autoBuy = false
     var maxQty = 10
+    var leadSec = 12
     var character = "专业金牌狗托"
     var alignRefresh = true
     var force = false
@@ -2092,6 +2116,8 @@ func parseCommonRunFlags(_ args: [String], startIndex: Int) -> (minPrice: Int, m
             autoBuy = true
         case "--max-qty":
             if i + 1 < args.count, let v = Int(args[i + 1]) { maxQty = max(1, min(50, v)); i += 1 }
+        case "--lead-sec":
+            if i + 1 < args.count, let v = Int(args[i + 1]) { leadSec = max(5, min(60, v)); i += 1 }
         case "--character":
             if i + 1 < args.count { character = args[i + 1]; i += 1 }
         case "--no-align-refresh":
@@ -2107,7 +2133,7 @@ func parseCommonRunFlags(_ args: [String], startIndex: Int) -> (minPrice: Int, m
         }
         i += 1
     }
-    return (minPrice, maxPrice, autoBuy, maxQty, character, alignRefresh, force, immediate, saveScreenshot)
+    return (minPrice, maxPrice, autoBuy, maxQty, leadSec, character, alignRefresh, force, immediate, saveScreenshot)
 }
 
 let args = CommandLine.arguments
@@ -2137,17 +2163,17 @@ case "stats":
     cmdStats(days: days)
 case "watch-start":
     let f = parseCommonRunFlags(args, startIndex: 2)
-    cmdWatchStart(minPrice: f.minPrice, maxPrice: f.maxPrice, autoBuy: f.autoBuy, maxQty: f.maxQty, character: f.character, immediate: f.immediate)
+    cmdWatchStart(minPrice: f.minPrice, maxPrice: f.maxPrice, autoBuy: f.autoBuy, maxQty: f.maxQty, leadSec: f.leadSec, character: f.character, immediate: f.immediate)
 case "watch-stop":
     cmdWatchStop()
 case "watch-status":
     cmdWatchStatus()
 case "watch-loop":
     let f = parseCommonRunFlags(args, startIndex: 2)
-    cmdWatchLoop(minPrice: f.minPrice, maxPrice: f.maxPrice, autoBuy: f.autoBuy, maxQty: f.maxQty, character: f.character, immediate: f.immediate)
+    cmdWatchLoop(minPrice: f.minPrice, maxPrice: f.maxPrice, autoBuy: f.autoBuy, maxQty: f.maxQty, leadSec: f.leadSec, character: f.character, immediate: f.immediate)
 case "run":
     let f = parseCommonRunFlags(args, startIndex: 2)
-    cmdRun(minPrice: f.minPrice, maxPrice: f.maxPrice, autoBuy: f.autoBuy, maxQty: f.maxQty, character: f.character, alignRefresh: f.alignRefresh, force: f.force, saveScreenshot: f.saveScreenshot)
+    cmdRun(minPrice: f.minPrice, maxPrice: f.maxPrice, autoBuy: f.autoBuy, maxQty: f.maxQty, leadSec: f.leadSec, character: f.character, alignRefresh: f.alignRefresh, force: f.force, saveScreenshot: f.saveScreenshot)
 default:
     cmdHelp()
 }
