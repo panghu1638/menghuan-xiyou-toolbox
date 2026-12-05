@@ -461,6 +461,32 @@ func parsePriceInfo(_ items: [OCRItem]) -> ParsedPriceInfo {
     return ParsedPriceInfo(unitPrice: unitPrice, totalPrice: totalPrice, cash: cash, stock: stock, itemVerified: itemVerified)
 }
 
+/// Extracts (x, y) coordinates shown under "长安城" (e.g. "（499,140）" at rx in [0.08, 0.23], ry in [0.12, 0.21]).
+func parseChanganCoords(_ items: [OCRItem]) -> (x: Int, y: Int)? {
+    for it in items where it.rx >= 0.08 && it.rx <= 0.23 && it.ry >= 0.12 && it.ry <= 0.21 {
+        var nums: [Int] = []
+        var cur = ""
+        for ch in it.text {
+            if ch.isASCII && ch.isNumber {
+                cur.append(ch)
+            } else if !cur.isEmpty {
+                if let v = Int(cur) { nums.append(v) }
+                cur = ""
+            }
+        }
+        if !cur.isEmpty, let v = Int(cur) { nums.append(v) }
+        if nums.count >= 2, (1...600).contains(nums[0]), (1...600).contains(nums[1]) {
+            return (nums[0], nums[1])
+        }
+    }
+    return nil
+}
+
+func isNearGemMerchant(_ coords: (x: Int, y: Int)?) -> Bool {
+    guard let c = coords else { return true } // if OCR missed coords, don't false-block
+    return abs(c.x - 499) <= 18 && abs(c.y - 140) <= 18
+}
+
 /// Resolves the live post-purchase unit price.
 /// Real-world gem merchant rises by +1,350 per unit bought; if OCR already shows the refreshed price, use it directly,
 /// otherwise estimate `boughtPrice + 1_350` so hitting `--max-qty` never falsely thinks price stayed below threshold.
@@ -599,8 +625,19 @@ func computeScheduleSuggestion(
         return ScheduleSuggestion(intervalMin: nil, checkAt: nil, refreshAt: nil, targetRefreshDate: nil, exactLoginDate: nil)
     }
     if !ok || unitPrice == nil {
-        let wake = now.addingTimeInterval(10 * 60)
-        return ScheduleSuggestion(intervalMin: 10, checkAt: formatClockHM(wake), refreshAt: nil, targetRefreshDate: nil, exactLoginDate: wake)
+        // Align error retry to the next :x0:10 refresh tick (instead of arbitrary +10m drift)
+        let nextTick = nextRefreshTickAfter(now)
+        let exactLogin = nextTick.addingTimeInterval(-5.0)
+        let rawWake = nextTick.addingTimeInterval(-60.0)
+        let wake = rawWake > now.addingTimeInterval(30.0) ? rawWake : nextTick
+        let mins = max(1, Int((wake.timeIntervalSince(now) / 60.0).rounded()))
+        return ScheduleSuggestion(
+            intervalMin: mins,
+            checkAt: formatClockHM(wake),
+            refreshAt: formatClockHMS(nextTick),
+            targetRefreshDate: nextTick,
+            exactLoginDate: exactLogin > now.addingTimeInterval(15.0) ? exactLogin : nextTick.addingTimeInterval(595.0)
+        )
     }
     let gap = unitPrice! - maxPrice
     if gap <= 0 {
@@ -1587,65 +1624,69 @@ func cmdRun(minPrice: Int, maxPrice: Int, autoBuy: Bool, maxQty: Int, character:
             throw NSError(domain: "mhxy-watcher", code: 20, userInfo: [NSLocalizedDescriptionKey: "登录超时或停留在未知界面: \(state.rawValue)（现场图已留存至 last_error.png）"])
         }
 
-        // Step 2: One-shot Merchant -> Shop -> 神兽涎 combo
+        // Step 2: Strict state-gated Merchant -> Shop -> 神兽涎 (ZERO blind clicks on open map so character NEVER walks away!)
         let tMerch = Date()
         if state == .ingame {
+            if let coords = parseChanganCoords(items), !isNearGemMerchant(coords) {
+                if let cg = gLastCapturedCG { saveCGImagePNG(cg, to: lastErrorImageURL().path) }
+                detectedBlocker = "角色当前坐标(\(coords.x),\(coords.y))已偏离宝石商人(499,140)，请走回宝石商人旁后执行 resume"
+                throw NSError(domain: "mhxy-watcher", code: 22, userInfo: [NSLocalizedDescriptionKey: detectedBlocker!])
+            }
+            // Click Gem Merchant NPC and VERIFY merchantDialog opened before clicking any dialog option!
             clickRel(win, rx: 0.500, ry: 0.450)
-            sleepSec(0.75)
+            var (st, nextItems) = try waitForState(win, targets: [.merchantDialog, .shopOpen], initialDelay: 0.70, maxChecks: 2, checkInterval: 0.45)
+            if st == .ingame {
+                clickRel(win, rx: 0.500, ry: 0.480)
+                (st, nextItems) = try waitForState(win, targets: [.merchantDialog, .shopOpen], initialDelay: 0.70, maxChecks: 2, checkInterval: 0.45)
+            }
+            state = st
+            items = nextItems
+        }
+
+        if state == .merchantDialog {
+            // Click left half of "我想购买你那些珍品" and VERIFY shopOpen before clicking 神兽涎!
             clickRel(win, rx: 0.760, ry: 0.268)
-            sleepSec(0.70)
-            clickRel(win, rx: 0.678, ry: 0.425)
-            sleepSec(0.45)
-        } else if state == .merchantDialog {
-            clickRel(win, rx: 0.760, ry: 0.268)
-            sleepSec(0.70)
-            clickRel(win, rx: 0.678, ry: 0.425)
-            sleepSec(0.45)
-        } else if state == .shopOpen {
-            clickRel(win, rx: 0.678, ry: 0.425)
-            sleepSec(0.45)
+            var (st, nextItems) = try waitForState(win, targets: [.shopOpen], initialDelay: 0.65, maxChecks: 2, checkInterval: 0.45)
+            if st == .merchantDialog {
+                clickRel(win, rx: 0.760, ry: 0.268)
+                (st, nextItems) = try waitForState(win, targets: [.shopOpen], initialDelay: 0.65, maxChecks: 2, checkInterval: 0.45)
+            }
+            state = st
+            items = nextItems
         }
 
         var latestShopItems: [OCRItem] = []
         var latestParsed = ParsedPriceInfo(unitPrice: nil, totalPrice: nil, cash: nil, stock: nil, itemVerified: false)
 
-        for attempt in 0...2 {
-            let shopItems = try captureAndOCR(win, saveTo: saveScreenshot)
-            let st = detectState(shopItems)
-            if st == .shopOpen {
-                endedInShop = true
-                latestShopItems = shopItems
-                latestParsed = parsePriceInfo(shopItems)
-                unitPrice = latestParsed.unitPrice
-                totalPrice = latestParsed.totalPrice
-                cashBefore = latestParsed.cash
-                cashAfter = latestParsed.cash
-                stock = latestParsed.stock
-                itemVerified = latestParsed.itemVerified
-                if unitPrice != nil && itemVerified {
+        if state == .shopOpen {
+            endedInShop = true
+            clickRel(win, rx: 0.678, ry: 0.425)
+            sleepSec(0.45)
+            for attempt in 0...2 {
+                let shopItems = try captureAndOCR(win, saveTo: saveScreenshot)
+                let st = detectState(shopItems)
+                if st == .shopOpen {
+                    latestShopItems = shopItems
+                    latestParsed = parsePriceInfo(shopItems)
+                    unitPrice = latestParsed.unitPrice
+                    totalPrice = latestParsed.totalPrice
+                    cashBefore = latestParsed.cash
+                    cashAfter = latestParsed.cash
+                    stock = latestParsed.stock
+                    itemVerified = latestParsed.itemVerified
+                    if unitPrice != nil && itemVerified {
+                        break
+                    }
+                    if attempt < 2 {
+                        clickRel(win, rx: 0.678, ry: 0.425)
+                        sleepSec(0.45)
+                    }
+                } else if st == .shareOverlay {
+                    clickRel(win, rx: 0.920, ry: 0.125)
+                    sleepSec(0.35)
+                } else {
                     break
                 }
-                if attempt < 2 {
-                    clickRel(win, rx: 0.678, ry: 0.425)
-                    sleepSec(0.45)
-                }
-            } else if st == .shareOverlay {
-                clickRel(win, rx: 0.920, ry: 0.125)
-                sleepSec(0.35)
-            } else if st == .merchantDialog && attempt < 2 {
-                clickRel(win, rx: 0.760, ry: 0.268)
-                sleepSec(0.70)
-                clickRel(win, rx: 0.678, ry: 0.425)
-                sleepSec(0.45)
-            } else if st == .ingame && attempt < 2 {
-                clickRel(win, rx: 0.500, ry: 0.480)
-                sleepSec(0.75)
-                clickRel(win, rx: 0.760, ry: 0.268)
-                sleepSec(0.70)
-                clickRel(win, rx: 0.678, ry: 0.425)
-                sleepSec(0.45)
-            } else {
-                break
             }
         }
         timings.merchant = round2(Date().timeIntervalSince(tMerch))
@@ -1920,6 +1961,14 @@ func runSelfTest() {
     assertEq(detectState([OCRItem(text: "个人空间", rx: 0.08, ry: 0.27), OCRItem(text: "朋友圈", rx: 0.08, ry: 0.56), OCRItem(text: "我想购买你那些珍品", rx: 0.72, ry: 0.31)]), .shareOverlay, "state_share_overlay")
     assertEq(detectState([OCRItem(text: "无法连接到 iPhone", rx: 0.5, ry: 0.5), OCRItem(text: "重新连接", rx: 0.5, ry: 0.6)]), .mirrorDisconnected, "state_mirror_disconnected")
     assertEq(detectState([OCRItem(text: "请解锁 iPhone 以继续", rx: 0.5, ry: 0.5)]), .mirrorDisconnected, "state_mirror_locked")
+
+    // 1.5 Coordinate guard (anti-walkaway)
+    let cNear = parseChanganCoords([OCRItem(text: "（499,140）", rx: 0.147, ry: 0.159)])
+    assertEq(cNear?.x, 499, "coords_near_x")
+    assertEq(cNear?.y, 140, "coords_near_y")
+    assertEq(isNearGemMerchant(cNear), true, "coords_is_near_true")
+    let cFar = parseChanganCoords([OCRItem(text: "(400,208)", rx: 0.147, ry: 0.159)])
+    assertEq(isNearGemMerchant(cFar), false, "coords_drifted_400_208_false")
 
     // 2. Price & totalPrice parsing
     let sample1 = [
