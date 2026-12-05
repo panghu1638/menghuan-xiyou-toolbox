@@ -599,13 +599,13 @@ func preLoginWaitSeconds(now: Date, alignRefresh: Bool, leadSec: Int = 12) -> Do
     return 0
 }
 
-/// If we arrived at the shop slightly before the :x0:10 refresh (within 20s before tick),
-/// wait until :x0:11 before clicking 神兽涎 so we always read the post-refresh price.
-func shopWaitForRefreshSeconds(now: Date) -> Double {
+/// If we are about to open the shop slightly before the :x0:10 refresh (within 25s before tick),
+/// wait until :x0:12 BEFORE clicking "我想购买你那些珍品" so the client fetches the fresh post-refresh price snapshot!
+func merchantWaitForRefreshSeconds(now: Date) -> Double {
     let nextTick = nextRefreshTickAfter(now)
     let delta = nextTick.timeIntervalSince(now)
     if delta > 0 && delta <= 25.0 {
-        return delta + 1.0
+        return delta + 2.0
     }
     return 0
 }
@@ -1660,6 +1660,13 @@ func cmdRun(minPrice: Int, maxPrice: Int, autoBuy: Bool, maxQty: Int, leadSec: I
         }
 
         if state == .merchantDialog {
+            // CRITICAL: Wait until :x0:12 BEFORE opening the shop window!
+            // Opening the shop before :x0:10 caches the previous 10-min price snapshot and does NOT auto-refresh in-place.
+            let preShopWait = merchantWaitForRefreshSeconds(now: Date())
+            if preShopWait > 0 {
+                logErr(String(format: "at merchant dialog early; waiting %.1fs until :x0:12 before opening shop to avoid stale price cache", preShopWait))
+                sleepSec(preShopWait)
+            }
             // Click left half of "我想购买你那些珍品" and VERIFY shopOpen before clicking 神兽涎!
             clickRel(win, rx: 0.760, ry: 0.268)
             var (st, nextItems) = try waitForState(win, targets: [.shopOpen], initialDelay: 0.65, maxChecks: 2, checkInterval: 0.45)
@@ -1676,11 +1683,6 @@ func cmdRun(minPrice: Int, maxPrice: Int, autoBuy: Bool, maxQty: Int, leadSec: I
 
         if state == .shopOpen {
             endedInShop = true
-            let shopWait = shopWaitForRefreshSeconds(now: Date())
-            if shopWait > 0 {
-                logErr(String(format: "arrived at shop early; waiting %.1fs until :x0:11 post-refresh before reading price", shopWait))
-                sleepSec(shopWait)
-            }
             clickRel(win, rx: 0.678, ry: 0.425)
             sleepSec(0.45)
             for attempt in 0...2 {
@@ -2083,9 +2085,9 @@ func runSelfTest() {
     let d050905 = iso.date(from: "2026-12-05T05:09:05+08:00")!
     assertEq(Int(preLoginWaitSeconds(now: d050905, alignRefresh: true, leadSec: 12).rounded()), 53, "prelogin_wait_050905_lead12")
     let d051005 = iso.date(from: "2026-12-05T05:10:05+08:00")!
-    assertEq(Int(shopWaitForRefreshSeconds(now: d051005).rounded()), 6, "shop_wait_051005_6s")
+    assertEq(Int(merchantWaitForRefreshSeconds(now: d051005).rounded()), 7, "merchant_wait_051005_7s")
     let d051015 = iso.date(from: "2026-12-05T05:10:15+08:00")!
-    assertEq(Int(shopWaitForRefreshSeconds(now: d051015).rounded()), 0, "shop_wait_051015_0s")
+    assertEq(Int(merchantWaitForRefreshSeconds(now: d051015).rounded()), 0, "merchant_wait_051015_0s")
 
     struct TestOut: Codable { let ok: Bool; let passed: Int; let failed: Int }
     printJSON(TestOut(ok: failed == 0, passed: passed, failed: failed))
