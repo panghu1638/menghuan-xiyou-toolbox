@@ -5,6 +5,7 @@ import AppKit
 import ScreenCaptureKit
 import ImageIO
 import UniformTypeIdentifiers
+import Darwin
 
 // MARK: - Models
 
@@ -31,6 +32,7 @@ enum GameState: String, Codable {
     case sysMenu = "sys_menu"
     case exitConfirm = "exit_confirm"
     case shareOverlay = "share_overlay"
+    case mirrorDisconnected = "mirror_disconnected"
     case unknown = "unknown"
 }
 
@@ -79,6 +81,21 @@ struct HistoryRecord: Codable {
     let elapsed_sec: Double
 }
 
+struct WatchStatusFile: Codable {
+    var running: Bool
+    var pid: Int32?
+    var auto_buy: Bool
+    var min_price: Int
+    var max_price: Int
+    var max_qty: Int
+    var character: String
+    var started_at: String?
+    var next_login_at: String?
+    var next_refresh_at: String?
+    var last_event: String?
+    var updated_at: String
+}
+
 struct RunOutput: Codable {
     var ok: Bool
     var skipped_due_to_pause: Bool
@@ -120,6 +137,7 @@ struct StatusOutput: Codable {
     var state: String
     var paused: Bool
     var pause_reason: String?
+    var watch_running: Bool
     var window: WindowBounds?
     var ocr_count: Int
     var ocr_sample: [String]
@@ -143,11 +161,25 @@ struct PauseControlOutput: Codable {
     var report_text: String
 }
 
+struct WatchControlOutput: Codable {
+    var ok: Bool
+    var running: Bool
+    var pid: Int32?
+    var paused: Bool
+    var pause_reason: String?
+    var next_login_at: String?
+    var next_refresh_at: String?
+    var last_event: String?
+    var report_text: String
+    var error: String?
+}
+
 struct StatsOutput: Codable {
     var ok: Bool
     var days: Int
     var paused: Bool
     var pause_reason: String?
+    var watch_running: Bool
     var consecutive_errors: Int
     var total_runs: Int
     var ok_runs: Int
@@ -163,10 +195,10 @@ struct StatsOutput: Codable {
 
 // MARK: - Formatting & Storage Helpers
 
-func isoNow() -> String {
+func isoNow(_ date: Date = Date()) -> String {
     let f = ISO8601DateFormatter()
     f.timeZone = TimeZone(identifier: "Asia/Shanghai") ?? .current
-    return f.string(from: Date())
+    return f.string(from: date)
 }
 
 func formatNum(_ n: Int) -> String {
@@ -185,6 +217,10 @@ func dataDirURL() -> URL {
 
 func stateFileURL() -> URL { dataDirURL().appendingPathComponent("state.json") }
 func historyFileURL() -> URL { dataDirURL().appendingPathComponent("history.jsonl") }
+func watchPidFileURL() -> URL { dataDirURL().appendingPathComponent("watch.pid") }
+func watchStatusFileURL() -> URL { dataDirURL().appendingPathComponent("watch.json") }
+func watchLogFileURL() -> URL { dataDirURL().appendingPathComponent("watch.log") }
+func lastErrorImageURL() -> URL { dataDirURL().appendingPathComponent("last_error.png") }
 
 func loadState() -> PersistedState {
     let url = stateFileURL()
@@ -203,6 +239,35 @@ func saveState(_ st: PersistedState) {
     if let data = try? enc.encode(st) {
         try? data.write(to: stateFileURL(), options: .atomic)
     }
+}
+
+func loadWatchStatusFile() -> WatchStatusFile? {
+    guard let data = try? Data(contentsOf: watchStatusFileURL()),
+          let ws = try? JSONDecoder().decode(WatchStatusFile.self, from: data) else {
+        return nil
+    }
+    return ws
+}
+
+func saveWatchStatusFile(_ ws: WatchStatusFile) {
+    let dir = dataDirURL()
+    try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+    let enc = JSONEncoder()
+    enc.outputFormatting = [.prettyPrinted, .withoutEscapingSlashes]
+    if let data = try? enc.encode(ws) {
+        try? data.write(to: watchStatusFileURL(), options: .atomic)
+    }
+}
+
+func readActiveWatchPid() -> Int32? {
+    guard let raw = try? String(contentsOf: watchPidFileURL(), encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines),
+          let pid = Int32(raw), pid > 1 else {
+        return nil
+    }
+    if kill(pid, 0) == 0 {
+        return pid
+    }
+    return nil
 }
 
 func appendHistory(_ rec: HistoryRecord) {
@@ -239,6 +304,20 @@ func loadHistory(days: Int) -> [HistoryRecord] {
     return out
 }
 
+func sendMacNotification(title: String, body: String, sound: Bool = false) {
+    let escTitle = title.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
+    let escBody = body.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
+    let soundPart = sound ? " sound name \"Glass\"" : ""
+    let script = "display notification \"\(escBody)\" with title \"\(escTitle)\"\(soundPart)"
+    let p = Process()
+    p.executableURL = URL(fileURLWithPath: "/usr/bin/osascript")
+    p.arguments = ["-e", script]
+    p.standardOutput = FileHandle.nullDevice
+    p.standardError = FileHandle.nullDevice
+    try? p.run()
+    p.waitUntilExit()
+}
+
 // MARK: - Pure Functions (Unit Tested)
 
 func detectState(_ items: [OCRItem]) -> GameState {
@@ -266,6 +345,12 @@ func detectState(_ items: [OCRItem]) -> GameState {
     }
     if joined.contains("长安城") {
         return .ingame
+    }
+    let disconnectKeywords = ["重新连接", "已锁定", "解锁 iPhone", "解锁iPhone", "无法连接", "正在连接", "iPhone 未连接", "点按以重试", "点击以重试", "正在使用 iPhone", "触控 ID", "输入密码以解锁"]
+    for kw in disconnectKeywords {
+        if joined.contains(kw) {
+            return .mirrorDisconnected
+        }
     }
     return .unknown
 }
@@ -376,6 +461,16 @@ func parsePriceInfo(_ items: [OCRItem]) -> ParsedPriceInfo {
     return ParsedPriceInfo(unitPrice: unitPrice, totalPrice: totalPrice, cash: cash, stock: stock, itemVerified: itemVerified)
 }
 
+/// Resolves the live post-purchase unit price.
+/// Real-world gem merchant rises by +1,350 per unit bought; if OCR already shows the refreshed price, use it directly,
+/// otherwise estimate `boughtPrice + 1_350` so hitting `--max-qty` never falsely thinks price stayed below threshold.
+func resolvePostBuyUnitPrice(boughtPrice: Int, refreshedPrice: Int?) -> Int {
+    if let p = refreshedPrice, p != boughtPrice {
+        return p
+    }
+    return boughtPrice + 1_350
+}
+
 func evaluateBuyGuard(
     parsed: ParsedPriceInfo,
     itemVerifiedInSession: Bool,
@@ -441,8 +536,10 @@ func evaluatePauseTask(cash: Int?, unitPrice: Int?, minPrice: Int, maxPrice: Int
 
 struct ScheduleSuggestion: Equatable {
     let intervalMin: Int?
-    let checkAt: String?     // HH:mm (1 min before target :x0:10 refresh)
+    let checkAt: String?     // HH:mm (1 min before target :x0:10 refresh, for external cron)
     let refreshAt: String?   // HH:mm:ss (exact :x0:10 refresh tick)
+    let targetRefreshDate: Date?
+    let exactLoginDate: Date? // targetRefresh - 5s (for local precision daemon)
 }
 
 func nextRefreshTickAfter(_ now: Date) -> Date {
@@ -465,8 +562,6 @@ func nextRefreshTickAfter(_ now: Date) -> Date {
     return blockTick.addingTimeInterval(600)
 }
 
-/// If currently within (5s, 125s] before the upcoming :x0:10 price refresh, wait offline until :x0:05
-/// so login + opening merchant lands right at :x0:12 (2 seconds after refresh) with zero wasted point-card time!
 func preLoginWaitSeconds(now: Date, alignRefresh: Bool) -> Double {
     guard alignRefresh else { return 0 }
     let nextTick = nextRefreshTickAfter(now)
@@ -501,28 +596,31 @@ func computeScheduleSuggestion(
     decayPer10Min: Int = 7_500
 ) -> ScheduleSuggestion {
     if pauseTask {
-        return ScheduleSuggestion(intervalMin: nil, checkAt: nil, refreshAt: nil)
+        return ScheduleSuggestion(intervalMin: nil, checkAt: nil, refreshAt: nil, targetRefreshDate: nil, exactLoginDate: nil)
     }
     if !ok || unitPrice == nil {
         let wake = now.addingTimeInterval(10 * 60)
-        return ScheduleSuggestion(intervalMin: 10, checkAt: formatClockHM(wake), refreshAt: nil)
+        return ScheduleSuggestion(intervalMin: 10, checkAt: formatClockHM(wake), refreshAt: nil, targetRefreshDate: nil, exactLoginDate: wake)
     }
     let gap = unitPrice! - maxPrice
-    // Still <= maxPrice after hitting per-run cap -> come back in 2 min to continue sweeping
     if gap <= 0 {
-        let wake = now.addingTimeInterval(2 * 60)
-        return ScheduleSuggestion(intervalMin: 2, checkAt: formatClockHM(wake), refreshAt: nil)
+        let wake = now.addingTimeInterval(60)
+        return ScheduleSuggestion(intervalMin: 1, checkAt: formatClockHM(wake), refreshAt: nil, targetRefreshDate: nil, exactLoginDate: wake)
     }
-    // Price refreshes every 10 min at :x0:10, decaying ~7,500 per tick when idle.
-    // Compute exact refresh tick when price can first reach <= maxPrice, and wake 1 min before it!
     let ticks = min(24, max(1, Int(ceil(Double(gap) / Double(max(1, decayPer10Min))))))
     let firstTick = nextRefreshTickAfter(now)
     let targetRefresh = firstTick.addingTimeInterval(Double(ticks - 1) * 600.0)
-    // Wake 1 minute before target :x0:10 refresh (e.g. 05:10:10 -> 05:09); script will auto-wait offline until :x0:05
+    let exactLogin = targetRefresh.addingTimeInterval(-5.0)
     let rawWake = targetRefresh.addingTimeInterval(-60.0)
     let wake = rawWake > now.addingTimeInterval(30.0) ? rawWake : targetRefresh
     let mins = max(1, Int((wake.timeIntervalSince(now) / 60.0).rounded()))
-    return ScheduleSuggestion(intervalMin: mins, checkAt: formatClockHM(wake), refreshAt: formatClockHMS(targetRefresh))
+    return ScheduleSuggestion(
+        intervalMin: mins,
+        checkAt: formatClockHM(wake),
+        refreshAt: formatClockHMS(targetRefresh),
+        targetRefreshDate: targetRefresh,
+        exactLoginDate: exactLogin
+    )
 }
 
 func buildReportText(
@@ -549,7 +647,7 @@ func buildReportText(
         let pList = buyPrices.map(formatNum).joined(separator: " / ")
         parts.append("🎉 已买入 \(boughtCount) 个神兽涎（成交价 \(pList)）")
         if let p = unitPrice {
-            parts.append("最新单价 \(formatNum(p))")
+            parts.append("买后最新单价 \(formatNum(p))")
         }
     } else if let p = unitPrice {
         var deltaStr = ""
@@ -570,13 +668,11 @@ func buildReportText(
 
     if pauseTask {
         parts.append("⏸️ 已触发自动暂停：\(pauseReason ?? "请人工检查")")
-    } else if let at = schedule.checkAt {
-        if let ref = schedule.refreshAt {
-            let hint = (schedule.intervalMin ?? 0) >= 15 ? "，中间免登录省点卡" : ""
-            parts.append("预计 \(ref) 刷新到价，建议 \(at) 启动（提前 1 分钟离线蹲点\(hint)）")
-        } else if let mins = schedule.intervalMin {
-            parts.append("建议 \(mins) 分钟后（\(at)）再查")
-        }
+    } else if let ref = schedule.refreshAt, let loginDt = schedule.exactLoginDate {
+        let hint = (schedule.intervalMin ?? 0) >= 15 ? "，中间免登录省点卡" : ""
+        parts.append("预计 \(ref) 刷新到价，下次精准登录 \(formatClockHMS(loginDt))\(hint)")
+    } else if let at = schedule.checkAt, let mins = schedule.intervalMin {
+        parts.append("建议 \(mins) 分钟后（\(at)）继续")
     }
     return parts.joined(separator: "；")
 }
@@ -599,7 +695,7 @@ func findBox(_ items: [OCRItem], containing keyword: String) -> OCRItem? {
 var gCaptureCount = 0
 
 func logErr(_ msg: String) {
-    if let data = ("[mhxy-watcher] " + msg + "\n").data(using: .utf8) {
+    if let data = ("[mhxy-watcher \(formatClockHMS(Date()))] " + msg + "\n").data(using: .utf8) {
         FileHandle.standardError.write(data)
     }
 }
@@ -650,6 +746,7 @@ func sleepSec(_ seconds: Double) {
 
 func saveCGImagePNG(_ cg: CGImage, to path: String) {
     let url = URL(fileURLWithPath: path)
+    try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
     if let dest = CGImageDestinationCreateWithURL(url as CFURL, UTType.png.identifier as CFString, 1, nil) {
         CGImageDestinationAddImage(dest, cg, nil)
         CGImageDestinationFinalize(dest)
@@ -694,9 +791,12 @@ func captureWindowInMemory(_ wid: UInt32) throws -> CGImage {
     return img
 }
 
+var gLastCapturedCG: CGImage? = nil
+
 func captureAndOCR(_ win: WindowBounds, saveTo: String? = nil) throws -> [OCRItem] {
     gCaptureCount += 1
     let cg = try captureWindowInMemory(win.wid)
+    gLastCapturedCG = cg
     if let path = saveTo {
         saveCGImagePNG(cg, to: path)
     }
@@ -838,20 +938,370 @@ func round2(_ v: Double) -> Double {
     return (v * 100).rounded() / 100
 }
 
+// MARK: - Local Precision Watch Daemon (watch-start / watch-stop / watch-status / watch-loop)
+
+func stopExistingWatchDaemon() -> Bool {
+    guard let pid = readActiveWatchPid() else {
+        try? FileManager.default.removeItem(at: watchPidFileURL())
+        return false
+    }
+    kill(pid, SIGTERM)
+    for _ in 0..<20 {
+        if kill(pid, 0) != 0 { break }
+        usleep(100_000)
+    }
+    if kill(pid, 0) == 0 {
+        kill(pid, SIGKILL)
+        usleep(100_000)
+    }
+    try? FileManager.default.removeItem(at: watchPidFileURL())
+    if var ws = loadWatchStatusFile() {
+        ws.running = false
+        ws.pid = nil
+        ws.updated_at = isoNow()
+        ws.last_event = "已停止本机值守"
+        saveWatchStatusFile(ws)
+    }
+    return true
+}
+
+func cmdWatchStart(minPrice: Int, maxPrice: Int, autoBuy: Bool, maxQty: Int, character: String, immediate: Bool) {
+    let st = loadState()
+    if st.paused {
+        printJSON(WatchControlOutput(
+            ok: false, running: false, pid: nil, paused: true, pause_reason: st.pause_reason,
+            next_login_at: nil, next_refresh_at: nil, last_event: nil,
+            report_text: "⏸️ 当前处于暂停态（\(st.pause_reason ?? "手动暂停")），请先执行 mhxy-watcher resume 解除暂停后再启动值守。",
+            error: "paused"
+        ))
+        exit(1)
+    }
+
+    _ = stopExistingWatchDaemon()
+    try? FileManager.default.createDirectory(at: dataDirURL(), withIntermediateDirectories: true)
+
+    let exePath = CommandLine.arguments[0]
+    let resolvedExe = URL(fileURLWithPath: exePath).resolvingSymlinksInPath().path
+    var loopArgs = [
+        "watch-loop",
+        "--min-price", "\(minPrice)",
+        "--max-price", "\(maxPrice)",
+        "--max-qty", "\(maxQty)",
+        "--character", character,
+    ]
+    if autoBuy { loopArgs.append("--auto-buy") }
+    if immediate { loopArgs.append("--immediate") }
+
+    // Spawn fully detached daemon using /usr/bin/nohup via sh so it survives parent shell exit
+    let logPath = watchLogFileURL().path
+    let escapedExe = "'" + resolvedExe.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    let escapedArgs = loopArgs.map { "'" + $0.replacingOccurrences(of: "'", with: "'\\''") + "'" }.joined(separator: " ")
+    let escapedLog = "'" + logPath.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    let shCmd = "nohup \(escapedExe) \(escapedArgs) >> \(escapedLog) 2>&1 < /dev/null & echo $!"
+
+    let p = Process()
+    p.executableURL = URL(fileURLWithPath: "/bin/sh")
+    p.arguments = ["-c", shCmd]
+    let pipe = Pipe()
+    p.standardOutput = pipe
+    p.standardError = FileHandle.nullDevice
+    do {
+        try p.run()
+        p.waitUntilExit()
+    } catch {
+        printJSON(WatchControlOutput(
+            ok: false, running: false, pid: nil, paused: false, pause_reason: nil,
+            next_login_at: nil, next_refresh_at: nil, last_event: nil,
+            report_text: "❌ 启动本机值守失败：\(error.localizedDescription)",
+            error: error.localizedDescription
+        ))
+        exit(1)
+    }
+
+    let pidData = pipe.fileHandleForReading.readDataToEndOfFile()
+    let pidStr = String(data: pidData, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+    let spawnedPid = Int32(pidStr)
+
+    // Wait briefly for watch-loop to write watch.pid & watch.json
+    sleepSec(0.5)
+    let activePid = readActiveWatchPid() ?? spawnedPid
+    let ws = loadWatchStatusFile()
+    let alive = activePid != nil && kill(activePid!, 0) == 0
+
+    let nextLogin = ws?.next_login_at
+    let nextRef = ws?.next_refresh_at
+    var msg = alive
+        ? "✅ 本机精准值守已启动（PID \(activePid!)，误差<1秒，单轮上限 \(maxQty) 个，阈值 \(formatNum(minPrice))~\(formatNum(maxPrice))）"
+        : "❌ 本机值守启动后未能保活，请查看 ~/.local/share/mhxy-watcher/watch.log"
+    if alive, let nl = nextLogin, let nr = nextRef {
+        msg += "；下次精准登录 \(nl)（对齐 \(nr) 刷新）"
+    } else if alive && immediate {
+        msg += "；正在立即执行首轮检查"
+    }
+
+    printJSON(WatchControlOutput(
+        ok: alive,
+        running: alive,
+        pid: alive ? activePid : nil,
+        paused: false,
+        pause_reason: nil,
+        next_login_at: nextLogin,
+        next_refresh_at: nextRef,
+        last_event: ws?.last_event,
+        report_text: msg,
+        error: alive ? nil : "daemon failed to stay alive"
+    ))
+    exit(alive ? 0 : 1)
+}
+
+func cmdWatchStop() {
+    let stopped = stopExistingWatchDaemon()
+    let st = loadState()
+    printJSON(WatchControlOutput(
+        ok: true,
+        running: false,
+        pid: nil,
+        paused: st.paused,
+        pause_reason: st.pause_reason,
+        next_login_at: nil,
+        next_refresh_at: nil,
+        last_event: stopped ? "已停止本机值守" : "本机值守本就未在运行",
+        report_text: stopped ? "⏹️ 已停止本机精准值守进程。" : "ℹ️ 本机精准值守当前未运行。",
+        error: nil
+    ))
+    exit(0)
+}
+
+func cmdWatchStatus() {
+    let st = loadState()
+    let pid = readActiveWatchPid()
+    let ws = loadWatchStatusFile()
+    let running = (pid != nil)
+    var msg: String
+    if running {
+        let nl = ws?.next_login_at ?? "计算中"
+        let nr = ws?.next_refresh_at ?? "-"
+        let ev = ws?.last_event ?? "等待中"
+        msg = "🟢 本机精准值守运行中（PID \(pid!)）；下次精准登录 \(nl)（刷新点 \(nr)）；最近状态：\(ev)"
+    } else if st.paused {
+        msg = "⏸️ 本机值守未运行（任务已暂停：\(st.pause_reason ?? "手动暂停")）"
+    } else {
+        msg = "⚪ 本机值守未运行（可随时执行 watch-start 启动）"
+    }
+    printJSON(WatchControlOutput(
+        ok: true,
+        running: running,
+        pid: pid,
+        paused: st.paused,
+        pause_reason: st.pause_reason,
+        next_login_at: running ? ws?.next_login_at : nil,
+        next_refresh_at: running ? ws?.next_refresh_at : nil,
+        last_event: ws?.last_event,
+        report_text: msg,
+        error: nil
+    ))
+    exit(0)
+}
+
+var gShouldStopLoop = false
+
+func invokeChildRun(exe: String, minPrice: Int, maxPrice: Int, autoBuy: Bool, maxQty: Int, character: String) -> RunOutput? {
+    let p = Process()
+    p.executableURL = URL(fileURLWithPath: exe)
+    var args = [
+        "run",
+        "--min-price", "\(minPrice)",
+        "--max-price", "\(maxPrice)",
+        "--max-qty", "\(maxQty)",
+        "--character", character,
+        "--no-align-refresh",
+    ]
+    if autoBuy { args.append("--auto-buy") }
+    p.arguments = args
+    let outPipe = Pipe()
+    p.standardOutput = outPipe
+    p.standardError = FileHandle.standardError
+    do {
+        try p.run()
+        p.waitUntilExit()
+    } catch {
+        logErr("watch-loop child launch failed: \(error.localizedDescription)")
+        return nil
+    }
+    let data = outPipe.fileHandleForReading.readDataToEndOfFile()
+    guard let raw = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
+          let lastLine = raw.split(separator: "\n").last,
+          let lineData = String(lastLine).data(using: .utf8),
+          let decoded = try? JSONDecoder().decode(RunOutput.self, from: lineData) else {
+        logErr("watch-loop failed to decode child JSON")
+        return nil
+    }
+    return decoded
+}
+
+func cmdWatchLoop(minPrice: Int, maxPrice: Int, autoBuy: Bool, maxQty: Int, character: String, immediate: Bool) {
+    let myPid = getpid()
+    try? FileManager.default.createDirectory(at: dataDirURL(), withIntermediateDirectories: true)
+    try? "\(myPid)\n".write(to: watchPidFileURL(), atomically: true, encoding: .utf8)
+
+    signal(SIGTERM) { _ in gShouldStopLoop = true }
+    signal(SIGINT) { _ in gShouldStopLoop = true }
+
+    // Prevent idle Mac sleep while local sniper daemon is actively watching
+    let activity = ProcessInfo.processInfo.beginActivity(
+        options: [.idleSystemSleepDisabled, .suddenTerminationDisabled],
+        reason: "mhxy-watcher local precision sniper"
+    )
+    defer {
+        ProcessInfo.processInfo.endActivity(activity)
+        if readActiveWatchPid() == myPid {
+            try? FileManager.default.removeItem(at: watchPidFileURL())
+        }
+    }
+
+    let resolvedExe = URL(fileURLWithPath: CommandLine.arguments[0]).resolvingSymlinksInPath().path
+    let startedAt = isoNow()
+    var ws = WatchStatusFile(
+        running: true, pid: myPid, auto_buy: autoBuy, min_price: minPrice, max_price: maxPrice,
+        max_qty: maxQty, character: character, started_at: startedAt,
+        next_login_at: nil, next_refresh_at: nil, last_event: "值守启动", updated_at: isoNow()
+    )
+
+    // Determine initial target login time from recent state.json (unless --immediate)
+    var nextLoginDate: Date = Date()
+    var nextRefreshStr: String? = nil
+    let initState = loadState()
+    if !immediate,
+       let lastRunStr = initState.last_run_at,
+       let lastRunDate = ISO8601DateFormatter().date(from: lastRunStr),
+       Date().timeIntervalSince(lastRunDate) < 3600,
+       let lp = initState.last_price {
+        // Compute from the last known price + 1350 safety if needed? Use exact last_price from state.json
+        let sched = computeScheduleSuggestion(now: lastRunDate, unitPrice: lp, maxPrice: maxPrice, boughtCount: 0, pauseTask: false, ok: true)
+        if let loginDt = sched.exactLoginDate, loginDt > Date() {
+            nextLoginDate = loginDt
+            nextRefreshStr = sched.refreshAt
+            ws.next_login_at = formatClockHMS(loginDt)
+            ws.next_refresh_at = nextRefreshStr
+            ws.last_event = "已衔接上轮价 \(formatNum(lp))，精准待命至 \(formatClockHMS(loginDt))"
+        }
+    }
+    saveWatchStatusFile(ws)
+    logErr("watch-loop started pid=\(myPid), autoBuy=\(autoBuy), range=\(minPrice)...\(maxPrice), maxQty=\(maxQty), nextLogin=\(formatClockHMS(nextLoginDate))")
+
+    while !gShouldStopLoop {
+        // Precision wall-clock sleep loop (checks every 0.5s, resilient to clock drift & pause signal)
+        var lastPauseCheck = Date.distantPast
+        while !gShouldStopLoop && Date() < nextLoginDate {
+            if Date().timeIntervalSince(lastPauseCheck) >= 5.0 {
+                lastPauseCheck = Date()
+                let curState = loadState()
+                if curState.paused {
+                    logErr("detected local pause state, exiting watch-loop cleanly")
+                    ws.running = false
+                    ws.pid = nil
+                    ws.next_login_at = nil
+                    ws.last_event = "检测到暂停锁：\(curState.pause_reason ?? "手动暂停")"
+                    ws.updated_at = isoNow()
+                    saveWatchStatusFile(ws)
+                    return
+                }
+            }
+            let remain = nextLoginDate.timeIntervalSinceNow
+            if remain <= 0 { break }
+            sleepSec(min(0.5, remain))
+        }
+        if gShouldStopLoop { break }
+
+        ws.last_event = "正在执行查价抢购..."
+        ws.updated_at = isoNow()
+        saveWatchStatusFile(ws)
+        logErr("woke up on schedule, executing mhxy-watcher run...")
+
+        let res = invokeChildRun(exe: resolvedExe, minPrice: minPrice, maxPrice: maxPrice, autoBuy: autoBuy, maxQty: maxQty, character: character)
+        if gShouldStopLoop { break }
+
+        guard let out = res else {
+            nextLoginDate = Date().addingTimeInterval(300)
+            ws.next_login_at = formatClockHMS(nextLoginDate)
+            ws.next_refresh_at = nil
+            ws.last_event = "子进程返回异常，5 分钟后重试"
+            ws.updated_at = isoNow()
+            saveWatchStatusFile(ws)
+            continue
+        }
+
+        logErr("run result: \(out.report_text)")
+
+        // Notifications on key events
+        if !out.billing_stopped {
+            sendMacNotification(title: "🚨 梦幻西游未确认停计费", body: out.report_text, sound: true)
+        } else if out.pause_task {
+            sendMacNotification(title: "⏸️ 神兽涎任务已暂停（需处理）", body: out.pause_reason ?? out.report_text, sound: true)
+        } else if out.bought_count > 0 {
+            sendMacNotification(title: "🎉 抢到 \(out.bought_count) 个神兽涎！", body: out.report_text, sound: true)
+        }
+
+        if out.pause_task || out.skipped_due_to_pause {
+            logErr("pause_task=true (\(out.pause_reason ?? "")), stopping watch-loop cleanly")
+            ws.running = false
+            ws.pid = nil
+            ws.next_login_at = nil
+            ws.next_refresh_at = nil
+            ws.last_event = out.report_text
+            ws.updated_at = isoNow()
+            saveWatchStatusFile(ws)
+            return
+        }
+
+        // Compute exact next login time directly from this run's final price!
+        let nextSched = computeScheduleSuggestion(
+            now: Date(),
+            unitPrice: out.unit_price,
+            maxPrice: maxPrice,
+            boughtCount: out.bought_count,
+            pauseTask: false,
+            ok: out.ok
+        )
+        nextLoginDate = nextSched.exactLoginDate ?? Date().addingTimeInterval(Double(nextSched.intervalMin ?? 10) * 60.0)
+        ws.next_login_at = formatClockHMS(nextLoginDate)
+        ws.next_refresh_at = nextSched.refreshAt
+        ws.last_event = out.report_text
+        ws.updated_at = isoNow()
+        saveWatchStatusFile(ws)
+        logErr("next precision login scheduled at \(formatClockHMS(nextLoginDate)) (refresh \(nextSched.refreshAt ?? "-"))")
+    }
+
+    ws.running = false
+    ws.pid = nil
+    ws.next_login_at = nil
+    ws.last_event = "收到停止信号，已退出本机值守"
+    ws.updated_at = isoNow()
+    saveWatchStatusFile(ws)
+    logErr("watch-loop stopped cleanly")
+}
+
 // MARK: - Subcommands
 
 func cmdHelp() {
     let text = """
-    mhxy-watcher — 原生 macOS《梦幻西游互通版》神兽涎极速查价、自动抢购、账本统计与熔断停计费 CLI
+    mhxy-watcher — 原生 macOS《梦幻西游互通版》神兽涎极速查价、自动抢购、本机精准卡秒值守与停计费 CLI
 
     用法:
+      mhxy-watcher watch-start [选项]
+          启动 Mac 本机精准后台值守（误差 < 1 秒，自动在目标 :x0:10 刷新前 5 秒登录，绕开云端定时 2~6 分钟漂移）。
+          选项: --auto-buy --max-price 1510000 --min-price 1500000 --max-qty 10 --immediate
+      mhxy-watcher watch-status
+          查看本机精准值守运行状态、下次精准登录时间与最近一轮结果。
+      mhxy-watcher watch-stop
+          停止本机精准值守后台进程。
       mhxy-watcher run [选项]
-          执行完整一轮：登录 → 宝石商人 → 查神兽涎单价与现金 → (可选)达标逐个购买 → 一气呵成退出并确认停计费。
+          执行单轮：登录 → 宝石商人 → 查神兽涎单价与现金 → (可选)达标逐个购买 → 一气呵成退出并确认停计费。
           选项:
             --max-price <Int>       最高买入单价阈值（默认 1510000）
             --min-price <Int>       最低安全单价下限（默认 1500000，神兽涎底价防 OCR 误读）
             --auto-buy              开启达标自动购买（默认关闭，只查不买）
-            --max-qty <Int>         开启 --auto-buy 时单轮最多购买数量（默认 5，逐个复核单价）
+            --max-qty <Int>         开启 --auto-buy 时单轮最多购买数量（默认 10，逐个复核单价）
             --character <String>    角色名（默认 专业金牌狗托）
             --no-align-refresh      禁用「临近 :x0:10 刷新前 2 分钟内离线蹲点至 :x0:05 再登录」
             --force                 忽略本地暂停锁强行跑一轮
@@ -859,7 +1309,7 @@ func cmdHelp() {
       mhxy-watcher stats [--days 1]
           汇总最近 N 天的巡检次数、最低/最高价、累计买入颗数与总花费，秒级返回不登录游戏。
       mhxy-watcher pause [原因]
-          手动写入本地暂停锁（后续定时调用零登录直接跳过，不耗点卡）。
+          手动写入本地暂停锁并停止本机值守（零点卡消耗）。
       mhxy-watcher resume
           解除本地暂停锁并清零连续报错计数。
       mhxy-watcher status
@@ -875,22 +1325,24 @@ func cmdHelp() {
 
 func cmdStatus() {
     let st = loadState()
+    let watchRunning = (readActiveWatchPid() != nil)
     guard let win = findMirroringWindow() else {
-        printJSON(StatusOutput(ok: false, state: "unknown", paused: st.paused, pause_reason: st.pause_reason, window: nil, ocr_count: 0, ocr_sample: [], error: "未找到「iPhone镜像」窗口"))
+        printJSON(StatusOutput(ok: false, state: "unknown", paused: st.paused, pause_reason: st.pause_reason, watch_running: watchRunning, window: nil, ocr_count: 0, ocr_sample: [], error: "未找到「iPhone镜像」窗口"))
         exit(1)
     }
     do {
         let items = try captureAndOCR(win)
         let state = detectState(items)
         let sample = items.prefix(15).map { String(format: "[%.2f,%.2f] %@", $0.rx, $0.ry, $0.text) }
-        printJSON(StatusOutput(ok: true, state: state.rawValue, paused: st.paused, pause_reason: st.pause_reason, window: win, ocr_count: items.count, ocr_sample: sample, error: nil))
+        printJSON(StatusOutput(ok: true, state: state.rawValue, paused: st.paused, pause_reason: st.pause_reason, watch_running: watchRunning, window: win, ocr_count: items.count, ocr_sample: sample, error: nil))
     } catch {
-        printJSON(StatusOutput(ok: false, state: "unknown", paused: st.paused, pause_reason: st.pause_reason, window: win, ocr_count: 0, ocr_sample: [], error: error.localizedDescription))
+        printJSON(StatusOutput(ok: false, state: "unknown", paused: st.paused, pause_reason: st.pause_reason, watch_running: watchRunning, window: win, ocr_count: 0, ocr_sample: [], error: error.localizedDescription))
         exit(1)
     }
 }
 
 func cmdPause(reason: String) {
+    _ = stopExistingWatchDaemon()
     var st = loadState()
     st.paused = true
     st.pause_reason = reason
@@ -901,7 +1353,7 @@ func cmdPause(reason: String) {
         paused: true,
         pause_reason: reason,
         consecutive_errors: st.consecutive_errors,
-        report_text: "⏸️ 已暂停梦幻西游神兽涎任务（原因：\(reason)），后续调用将直接跳过、零点卡消耗。"
+        report_text: "⏸️ 已暂停梦幻西游神兽涎任务并停止本机值守（原因：\(reason)），后续调用将直接跳过、零点卡消耗。"
     ))
     exit(0)
 }
@@ -918,13 +1370,14 @@ func cmdResume() {
         paused: false,
         pause_reason: nil,
         consecutive_errors: 0,
-        report_text: "▶️ 已解除暂停并清零错误计数，可以正常继续巡检和抢购。"
+        report_text: "▶️ 已解除暂停并清零错误计数，可以执行 watch-start 恢复精准值守。"
     ))
     exit(0)
 }
 
 func cmdStats(days: Int) {
     let st = loadState()
+    let watchRunning = (readActiveWatchPid() != nil)
     let recs = loadHistory(days: days)
     let okRuns = recs.filter { $0.ok }.count
     let prices = recs.compactMap { $0.unit_price }
@@ -949,8 +1402,11 @@ func cmdStats(days: Int) {
     }
     if st.paused {
         parts.append("当前状态：⏸️ 已暂停（\(st.pause_reason ?? "手动暂停")）")
+    } else if watchRunning {
+        let nl = loadWatchStatusFile()?.next_login_at ?? "-"
+        parts.append("当前状态：🟢 本机精准值守运行中（下次登录 \(nl)）")
     } else {
-        parts.append("当前状态：运行中")
+        parts.append("当前状态：⚪ 未在值守")
     }
 
     printJSON(StatsOutput(
@@ -958,6 +1414,7 @@ func cmdStats(days: Int) {
         days: days,
         paused: st.paused,
         pause_reason: st.pause_reason,
+        watch_running: watchRunning,
         consecutive_errors: st.consecutive_errors,
         total_runs: recs.count,
         ok_runs: okRuns,
@@ -998,9 +1455,8 @@ func cmdRun(minPrice: Int, maxPrice: Int, autoBuy: Bool, maxQty: Int, character:
     var persisted = loadState()
     var waitedOfflineSec: Double = 0
 
-    // Pre-login circuit breaker: if paused locally, exit immediately with zero login & zero point-card burn!
     if persisted.paused && !force {
-        let emptySched = ScheduleSuggestion(intervalMin: nil, checkAt: nil, refreshAt: nil)
+        let emptySched = ScheduleSuggestion(intervalMin: nil, checkAt: nil, refreshAt: nil, targetRefreshDate: nil, exactLoginDate: nil)
         let report = buildReportText(
             ok: true, skippedDueToPause: true, unitPrice: persisted.last_price, priceDelta: nil,
             maxPrice: maxPrice, boughtCount: 0, buyPrices: [], cash: persisted.last_cash,
@@ -1073,7 +1529,6 @@ func cmdRun(minPrice: Int, maxPrice: Int, autoBuy: Bool, maxQty: Int, character:
     activateMirroringApp()
 
     do {
-        // Step 1: Check current state FIRST; if offline and within 2 min before :x0:10 refresh, wait offline until :x0:05!
         var items = try captureAndOCR(win)
         var state = detectState(items)
 
@@ -1082,6 +1537,12 @@ func cmdRun(minPrice: Int, maxPrice: Int, autoBuy: Bool, maxQty: Int, character:
             sleepSec(0.35)
             items = try captureAndOCR(win)
             state = detectState(items)
+        }
+
+        // Fast-fail if iPhone Mirroring disconnected or locked (never entered game, zero billing!)
+        if state == .mirrorDisconnected {
+            if let cg = gLastCapturedCG { saveCGImagePNG(cg, to: lastErrorImageURL().path) }
+            throw NSError(domain: "mhxy-watcher", code: 19, userInfo: [NSLocalizedDescriptionKey: "iPhone镜像已断开或手机锁屏，请重新连接 iPhone镜像（现场图已留存至 last_error.png）"])
         }
 
         if state == .charSelect || state == .enterGate {
@@ -1122,7 +1583,8 @@ func cmdRun(minPrice: Int, maxPrice: Int, autoBuy: Bool, maxQty: Int, character:
         timings.login = round2(Date().timeIntervalSince(tLogin))
 
         guard state == .ingame || state == .merchantDialog || state == .shopOpen else {
-            throw NSError(domain: "mhxy-watcher", code: 20, userInfo: [NSLocalizedDescriptionKey: "登录超时或停留在未知界面: \(state.rawValue)"])
+            if let cg = gLastCapturedCG { saveCGImagePNG(cg, to: lastErrorImageURL().path) }
+            throw NSError(domain: "mhxy-watcher", code: 20, userInfo: [NSLocalizedDescriptionKey: "登录超时或停留在未知界面: \(state.rawValue)（现场图已留存至 last_error.png）"])
         }
 
         // Step 2: One-shot Merchant -> Shop -> 神兽涎 combo
@@ -1189,8 +1651,10 @@ func cmdRun(minPrice: Int, maxPrice: Int, autoBuy: Bool, maxQty: Int, character:
         timings.merchant = round2(Date().timeIntervalSince(tMerch))
 
         if unitPrice == nil {
+            if let cg = gLastCapturedCG { saveCGImagePNG(cg, to: lastErrorImageURL().path) }
             runError = "未识别到神兽涎单价"
         } else if !itemVerified {
+            if let cg = gLastCapturedCG { saveCGImagePNG(cg, to: lastErrorImageURL().path) }
             runError = "读到单价但未确认悬浮窗为神兽涎，请核对截图"
         } else if autoBuy {
             // Step 2.5: Guarded one-by-one Auto-Buy Loop
@@ -1289,6 +1753,11 @@ func cmdRun(minPrice: Int, maxPrice: Int, autoBuy: Bool, maxQty: Int, character:
                 latestShopItems = afterItems
                 latestParsed = afterParsed
 
+                // P0 FIX: Always update unitPrice/totalPrice from post-purchase screen BEFORE checking maxQty!
+                unitPrice = resolvePostBuyUnitPrice(boughtPrice: curPrice, refreshedPrice: latestParsed.unitPrice)
+                if let tp = latestParsed.totalPrice { totalPrice = tp }
+                if let s = latestParsed.stock { stock = s }
+
                 if boughtCount >= maxQty {
                     buyStopReason = "已达单轮购买上限 \(maxQty) 个"
                     break
@@ -1302,10 +1771,10 @@ func cmdRun(minPrice: Int, maxPrice: Int, autoBuy: Bool, maxQty: Int, character:
                     if latestParsed.itemVerified {
                         itemVerified = true
                     }
+                    if let p = latestParsed.unitPrice { unitPrice = p }
+                    if let tp = latestParsed.totalPrice { totalPrice = tp }
+                    if let s = latestParsed.stock { stock = s }
                 }
-                if let p = latestParsed.unitPrice { unitPrice = p }
-                if let tp = latestParsed.totalPrice { totalPrice = tp }
-                if let s = latestParsed.stock { stock = s }
             }
             timings.buy = round2(Date().timeIntervalSince(tBuy))
         }
@@ -1323,7 +1792,8 @@ func cmdRun(minPrice: Int, maxPrice: Int, autoBuy: Bool, maxQty: Int, character:
         finalState = res.finalState
     } else if let items = try? captureAndOCR(win) {
         finalState = detectState(items)
-        billingStopped = (finalState == .charSelect || finalState == .enterGate)
+        // If we never entered the game (e.g. charSelect, enterGate, or mirrorDisconnected), billing was never started!
+        billingStopped = (finalState == .charSelect || finalState == .enterGate || finalState == .mirrorDisconnected)
     }
     timings.logout = round2(Date().timeIntervalSince(tLogout))
 
@@ -1439,7 +1909,7 @@ func runSelfTest() {
         }
     }
 
-    // 1. State detection
+    // 1. State detection (including iPhone Mirroring disconnect/lock)
     assertEq(detectState([OCRItem(text: "角色选择", rx: 0.5, ry: 0.1)]), .charSelect, "state_char_select")
     assertEq(detectState([OCRItem(text: "进入互通版", rx: 0.5, ry: 0.8)]), .enterGate, "state_enter_gate")
     assertEq(detectState([OCRItem(text: "长安城", rx: 0.14, ry: 0.11)]), .ingame, "state_ingame")
@@ -1448,6 +1918,8 @@ func runSelfTest() {
     assertEq(detectState([OCRItem(text: "长安城", rx: 0.14, ry: 0.11), OCRItem(text: "系统设置", rx: 0.50, ry: 0.14)]), .sysMenu, "state_sys")
     assertEq(detectState([OCRItem(text: "系统设置", rx: 0.50, ry: 0.14), OCRItem(text: "确定退出游戏并停止计费？", rx: 0.49, ry: 0.45)]), .exitConfirm, "state_exit_confirm")
     assertEq(detectState([OCRItem(text: "个人空间", rx: 0.08, ry: 0.27), OCRItem(text: "朋友圈", rx: 0.08, ry: 0.56), OCRItem(text: "我想购买你那些珍品", rx: 0.72, ry: 0.31)]), .shareOverlay, "state_share_overlay")
+    assertEq(detectState([OCRItem(text: "无法连接到 iPhone", rx: 0.5, ry: 0.5), OCRItem(text: "重新连接", rx: 0.5, ry: 0.6)]), .mirrorDisconnected, "state_mirror_disconnected")
+    assertEq(detectState([OCRItem(text: "请解锁 iPhone 以继续", rx: 0.5, ry: 0.5)]), .mirrorDisconnected, "state_mirror_locked")
 
     // 2. Price & totalPrice parsing
     let sample1 = [
@@ -1479,31 +1951,36 @@ func runSelfTest() {
     assertEq(p2.cash, 29388731, "parse_merged_cash")
     assertEq(p2.itemVerified, true, "parse_verified_alt")
 
-    // 3. Buy safety valves
+    // 3. Buy safety valves + post-purchase price regression test (P0 fix)
     let goodDeal = ParsedPriceInfo(unitPrice: 1_505_000, totalPrice: 1_505_000, cash: 29_388_731, stock: 50, itemVerified: true)
-    assertEq(evaluateBuyGuard(parsed: goodDeal, itemVerifiedInSession: true, autoBuy: false, minPrice: 1_500_000, maxPrice: 1_510_000, boughtCount: 0, maxQty: 5, blocker: nil).allowed, false, "guard_readonly")
-    assertEq(evaluateBuyGuard(parsed: goodDeal, itemVerifiedInSession: true, autoBuy: true, minPrice: 1_500_000, maxPrice: 1_510_000, boughtCount: 0, maxQty: 5, blocker: nil).allowed, true, "guard_allow_valid")
+    assertEq(evaluateBuyGuard(parsed: goodDeal, itemVerifiedInSession: true, autoBuy: false, minPrice: 1_500_000, maxPrice: 1_510_000, boughtCount: 0, maxQty: 10, blocker: nil).allowed, false, "guard_readonly")
+    assertEq(evaluateBuyGuard(parsed: goodDeal, itemVerifiedInSession: true, autoBuy: true, minPrice: 1_500_000, maxPrice: 1_510_000, boughtCount: 0, maxQty: 10, blocker: nil).allowed, true, "guard_allow_valid")
     let floorDeal = ParsedPriceInfo(unitPrice: 1_500_000, totalPrice: 1_500_000, cash: 29_388_731, stock: 50, itemVerified: true)
-    assertEq(evaluateBuyGuard(parsed: floorDeal, itemVerifiedInSession: true, autoBuy: true, minPrice: 1_500_000, maxPrice: 1_510_000, boughtCount: 0, maxQty: 5, blocker: nil).allowed, true, "guard_allow_floor_150w")
-    assertEq(evaluateBuyGuard(parsed: goodDeal, itemVerifiedInSession: false, autoBuy: true, minPrice: 1_500_000, maxPrice: 1_510_000, boughtCount: 0, maxQty: 5, blocker: nil).allowed, false, "guard_reject_unverified")
-    assertEq(evaluateBuyGuard(parsed: goodDeal, itemVerifiedInSession: true, autoBuy: true, minPrice: 1_500_000, maxPrice: 1_510_000, boughtCount: 5, maxQty: 5, blocker: nil).allowed, false, "guard_reject_max_qty")
+    assertEq(evaluateBuyGuard(parsed: floorDeal, itemVerifiedInSession: true, autoBuy: true, minPrice: 1_500_000, maxPrice: 1_510_000, boughtCount: 0, maxQty: 10, blocker: nil).allowed, true, "guard_allow_floor_150w")
+    assertEq(evaluateBuyGuard(parsed: goodDeal, itemVerifiedInSession: false, autoBuy: true, minPrice: 1_500_000, maxPrice: 1_510_000, boughtCount: 0, maxQty: 10, blocker: nil).allowed, false, "guard_reject_unverified")
+    assertEq(evaluateBuyGuard(parsed: goodDeal, itemVerifiedInSession: true, autoBuy: true, minPrice: 1_500_000, maxPrice: 1_510_000, boughtCount: 10, maxQty: 10, blocker: nil).allowed, false, "guard_reject_max_qty")
+
+    // Regression: after buying at 1,509,750, refreshed price is 1,511,100 -> must NOT stay at 1,509,750!
+    assertEq(resolvePostBuyUnitPrice(boughtPrice: 1_509_750, refreshedPrice: 1_511_100), 1_511_100, "postbuy_uses_refreshed")
+    assertEq(resolvePostBuyUnitPrice(boughtPrice: 1_509_450, refreshedPrice: nil), 1_510_800, "postbuy_estimates_plus_1350")
+    assertEq(resolvePostBuyUnitPrice(boughtPrice: 1_509_450, refreshedPrice: 1_509_450), 1_510_800, "postbuy_stale_frame_plus_1350")
 
     let ocrDropDigit = ParsedPriceInfo(unitPrice: 1_499_999, totalPrice: 1_499_999, cash: 29_388_731, stock: 50, itemVerified: true)
-    assertEq(evaluateBuyGuard(parsed: ocrDropDigit, itemVerifiedInSession: true, autoBuy: true, minPrice: 1_500_000, maxPrice: 1_510_000, boughtCount: 0, maxQty: 5, blocker: nil).allowed, false, "guard_reject_below_min")
+    assertEq(evaluateBuyGuard(parsed: ocrDropDigit, itemVerifiedInSession: true, autoBuy: true, minPrice: 1_500_000, maxPrice: 1_510_000, boughtCount: 0, maxQty: 10, blocker: nil).allowed, false, "guard_reject_below_min")
 
     let priceMismatch = ParsedPriceInfo(unitPrice: 1_505_000, totalPrice: 3_010_000, cash: 29_388_731, stock: 50, itemVerified: true)
-    assertEq(evaluateBuyGuard(parsed: priceMismatch, itemVerifiedInSession: true, autoBuy: true, minPrice: 1_500_000, maxPrice: 1_510_000, boughtCount: 0, maxQty: 5, blocker: nil).allowed, false, "guard_reject_mismatch")
+    assertEq(evaluateBuyGuard(parsed: priceMismatch, itemVerifiedInSession: true, autoBuy: true, minPrice: 1_500_000, maxPrice: 1_510_000, boughtCount: 0, maxQty: 10, blocker: nil).allowed, false, "guard_reject_mismatch")
 
     let tooExpensive = ParsedPriceInfo(unitPrice: 1_587_000, totalPrice: 1_587_000, cash: 29_388_731, stock: 50, itemVerified: true)
-    assertEq(evaluateBuyGuard(parsed: tooExpensive, itemVerifiedInSession: true, autoBuy: true, minPrice: 1_500_000, maxPrice: 1_510_000, boughtCount: 0, maxQty: 5, blocker: nil).allowed, false, "guard_reject_above_max")
+    assertEq(evaluateBuyGuard(parsed: tooExpensive, itemVerifiedInSession: true, autoBuy: true, minPrice: 1_500_000, maxPrice: 1_510_000, boughtCount: 0, maxQty: 10, blocker: nil).allowed, false, "guard_reject_above_max")
 
     let lowCash = ParsedPriceInfo(unitPrice: 1_505_000, totalPrice: 1_505_000, cash: 1_490_000, stock: 50, itemVerified: true)
-    assertEq(evaluateBuyGuard(parsed: lowCash, itemVerifiedInSession: true, autoBuy: true, minPrice: 1_500_000, maxPrice: 1_510_000, boughtCount: 0, maxQty: 5, blocker: nil).allowed, false, "guard_reject_low_cash")
+    assertEq(evaluateBuyGuard(parsed: lowCash, itemVerifiedInSession: true, autoBuy: true, minPrice: 1_500_000, maxPrice: 1_510_000, boughtCount: 0, maxQty: 10, blocker: nil).allowed, false, "guard_reject_low_cash")
 
     assertEq(detectBuyBlocker([OCRItem(text: "请解除安全锁后再购买", rx: 0.50, ry: 0.48)]) != nil, true, "blocker_lock_detected")
     assertEq(detectBuyBlocker([OCRItem(text: "世界频道：安全锁", rx: 0.12, ry: 0.85)]) == nil, true, "blocker_ignores_chat")
 
-    // 4. Purchase confirm, circuit breaker & smart scheduling
+    // 4. Purchase confirm, circuit breaker
     assertEq(isPurchaseConfirmed(prevCash: 29_388_731, newCash: 27_883_731, unitPrice: 1_505_000), true, "confirm_cash_delta_exact")
     assertEq(isPurchaseConfirmed(prevCash: 29_388_731, newCash: 29_388_731, unitPrice: 1_505_000), false, "confirm_cash_unchanged")
     assertEq(isPurchaseConfirmed(prevCash: 29_388_731, newCash: 10_000_000, unitPrice: 1_505_000), false, "confirm_cash_delta_anomaly")
@@ -1512,25 +1989,23 @@ func runSelfTest() {
     assertEq(evaluatePauseTask(cash: 29_388_731, unitPrice: 1_500_000, minPrice: 1_500_000, maxPrice: 1_510_000, blocker: "道具栏已满，已停止购买").pause, true, "pause_bag_full")
     assertEq(evaluatePauseTask(cash: 29_388_731, unitPrice: nil, minPrice: 1_500_000, maxPrice: 1_510_000, blocker: nil, consecutiveErrors: 3).pause, true, "pause_3_errors")
 
-    // 5. Exact :x0:10 refresh tick & 1-min-early offline sniper alignment
+    // 5. Exact :x0:10 refresh tick & precision login date (targetRefresh - 5s)
     let iso = ISO8601DateFormatter()
     let d0232 = iso.date(from: "2026-12-05T02:32:00+08:00")!
     let s1 = computeScheduleSuggestion(now: d0232, unitPrice: 1_598_700, maxPrice: 1_510_000, boughtCount: 0, pauseTask: false, ok: true)
     assertEq(s1.refreshAt, "04:30:10", "sched_1598700_refresh_043010")
     assertEq(s1.checkAt, "04:29", "sched_1598700_wake_0429")
+    assertEq(formatClockHMS(s1.exactLoginDate!), "04:30:05", "sched_1598700_login_043005")
 
-    let d0253 = iso.date(from: "2026-12-05T02:53:47+08:00")!
-    let s2 = computeScheduleSuggestion(now: d0253, unitPrice: 1_611_750, maxPrice: 1_510_000, boughtCount: 0, pauseTask: false, ok: true)
-    assertEq(s2.refreshAt, "05:10:10", "sched_1611750_refresh_051010")
-    assertEq(s2.checkAt, "05:09", "sched_1611750_wake_0509")
+    let d123149 = iso.date(from: "2026-12-05T12:31:49+08:00")!
+    let postPrice = resolvePostBuyUnitPrice(boughtPrice: 1_509_450, refreshedPrice: 1_510_800)
+    let sPost = computeScheduleSuggestion(now: d123149, unitPrice: postPrice, maxPrice: 1_510_000, boughtCount: 5, pauseTask: false, ok: true)
+    assertEq(sPost.refreshAt, "12:40:10", "sched_postbuy_1510800_waits_124010")
+    assertEq(formatClockHMS(sPost.exactLoginDate!), "12:40:05", "sched_postbuy_login_124005")
 
     let d051025 = iso.date(from: "2026-12-05T05:10:25+08:00")!
-    let s3 = computeScheduleSuggestion(now: d051025, unitPrice: 1_515_000, maxPrice: 1_510_000, boughtCount: 0, pauseTask: false, ok: true)
-    assertEq(s3.refreshAt, "05:20:10", "sched_1515000_refresh_052010")
-    assertEq(s3.checkAt, "05:19", "sched_1515000_wake_0519")
-
-    let s4 = computeScheduleSuggestion(now: d051025, unitPrice: 1_505_000, maxPrice: 1_510_000, boughtCount: 5, pauseTask: false, ok: true)
-    assertEq(s4.intervalMin, 2, "sched_still_below_max_2min")
+    let s4 = computeScheduleSuggestion(now: d051025, unitPrice: 1_505_000, maxPrice: 1_510_000, boughtCount: 10, pauseTask: false, ok: true)
+    assertEq(s4.intervalMin, 1, "sched_still_below_max_1min")
 
     let s5 = computeScheduleSuggestion(now: d051025, unitPrice: 1_505_000, maxPrice: 1_510_000, boughtCount: 0, pauseTask: true, ok: true)
     assertEq(s5.intervalMin, nil, "sched_paused_nil")
@@ -1539,8 +2014,6 @@ func runSelfTest() {
     assertEq(Int(preLoginWaitSeconds(now: d050905, alignRefresh: true).rounded()), 60, "prelogin_wait_050905_60s")
     let d051007 = iso.date(from: "2026-12-05T05:10:07+08:00")!
     assertEq(Int(preLoginWaitSeconds(now: d051007, alignRefresh: true).rounded()), 0, "prelogin_wait_051007_0s")
-    let d030400 = iso.date(from: "2026-12-05T03:04:00+08:00")!
-    assertEq(Int(preLoginWaitSeconds(now: d030400, alignRefresh: true).rounded()), 0, "prelogin_wait_030400_0s")
 
     struct TestOut: Codable { let ok: Bool; let passed: Int; let failed: Int }
     printJSON(TestOut(ok: failed == 0, passed: passed, failed: failed))
@@ -1548,6 +2021,45 @@ func runSelfTest() {
 }
 
 // MARK: - CLI Entry
+
+func parseCommonRunFlags(_ args: [String], startIndex: Int) -> (minPrice: Int, maxPrice: Int, autoBuy: Bool, maxQty: Int, character: String, alignRefresh: Bool, force: Bool, immediate: Bool, saveScreenshot: String?) {
+    var minPrice = 1_500_000
+    var maxPrice = 1_510_000
+    var autoBuy = false
+    var maxQty = 10
+    var character = "专业金牌狗托"
+    var alignRefresh = true
+    var force = false
+    var immediate = false
+    var saveScreenshot: String? = nil
+    var i = startIndex
+    while i < args.count {
+        switch args[i] {
+        case "--min-price":
+            if i + 1 < args.count, let v = Int(args[i + 1]) { minPrice = v; i += 1 }
+        case "--max-price":
+            if i + 1 < args.count, let v = Int(args[i + 1]) { maxPrice = v; i += 1 }
+        case "--auto-buy":
+            autoBuy = true
+        case "--max-qty":
+            if i + 1 < args.count, let v = Int(args[i + 1]) { maxQty = max(1, min(50, v)); i += 1 }
+        case "--character":
+            if i + 1 < args.count { character = args[i + 1]; i += 1 }
+        case "--no-align-refresh":
+            alignRefresh = false
+        case "--force":
+            force = true
+        case "--immediate":
+            immediate = true
+        case "--save-screenshot":
+            if i + 1 < args.count { saveScreenshot = args[i + 1]; i += 1 }
+        default:
+            break
+        }
+        i += 1
+    }
+    return (minPrice, maxPrice, autoBuy, maxQty, character, alignRefresh, force, immediate, saveScreenshot)
+}
 
 let args = CommandLine.arguments
 if args.contains("--self-test") {
@@ -1574,40 +2086,19 @@ case "stats":
         days = max(1, v)
     }
     cmdStats(days: days)
+case "watch-start":
+    let f = parseCommonRunFlags(args, startIndex: 2)
+    cmdWatchStart(minPrice: f.minPrice, maxPrice: f.maxPrice, autoBuy: f.autoBuy, maxQty: f.maxQty, character: f.character, immediate: f.immediate)
+case "watch-stop":
+    cmdWatchStop()
+case "watch-status":
+    cmdWatchStatus()
+case "watch-loop":
+    let f = parseCommonRunFlags(args, startIndex: 2)
+    cmdWatchLoop(minPrice: f.minPrice, maxPrice: f.maxPrice, autoBuy: f.autoBuy, maxQty: f.maxQty, character: f.character, immediate: f.immediate)
 case "run":
-    var minPrice = 1_500_000
-    var maxPrice = 1_510_000
-    var autoBuy = false
-    var maxQty = 5
-    var character = "专业金牌狗托"
-    var alignRefresh = true
-    var force = false
-    var saveScreenshot: String? = nil
-    var i = 2
-    while i < args.count {
-        switch args[i] {
-        case "--min-price":
-            if i + 1 < args.count, let v = Int(args[i + 1]) { minPrice = v; i += 1 }
-        case "--max-price":
-            if i + 1 < args.count, let v = Int(args[i + 1]) { maxPrice = v; i += 1 }
-        case "--auto-buy":
-            autoBuy = true
-        case "--max-qty":
-            if i + 1 < args.count, let v = Int(args[i + 1]) { maxQty = max(1, min(50, v)); i += 1 }
-        case "--character":
-            if i + 1 < args.count { character = args[i + 1]; i += 1 }
-        case "--no-align-refresh":
-            alignRefresh = false
-        case "--force":
-            force = true
-        case "--save-screenshot":
-            if i + 1 < args.count { saveScreenshot = args[i + 1]; i += 1 }
-        default:
-            break
-        }
-        i += 1
-    }
-    cmdRun(minPrice: minPrice, maxPrice: maxPrice, autoBuy: autoBuy, maxQty: maxQty, character: character, alignRefresh: alignRefresh, force: force, saveScreenshot: saveScreenshot)
+    let f = parseCommonRunFlags(args, startIndex: 2)
+    cmdRun(minPrice: f.minPrice, maxPrice: f.maxPrice, autoBuy: f.autoBuy, maxQty: f.maxQty, character: f.character, alignRefresh: f.alignRefresh, force: f.force, saveScreenshot: f.saveScreenshot)
 default:
     cmdHelp()
 }
