@@ -44,7 +44,7 @@ class TestChatAlignCore(unittest.TestCase):
         self.assertEqual(roundtrip, groups)
 
     def test_overline_smart_split_and_dominant_symbol(self):
-        cfg = AlignConfig()
+        cfg = AlignConfig(style="mix")
         sample = (
             " #Y收4级家具=25w未开图纸==也来收大丸子=74W=收神兽诞=148W "
             "收神兜兜==#32 狗托幸运丸买多可退 免打武器灵饰 "
@@ -76,7 +76,7 @@ class TestChatAlignCore(unittest.TestCase):
         self.assertEqual(len(rows), 8)
 
     def test_trailing_emoji_digit_guard_only_before_digit(self):
-        cfg = AlignConfig()
+        cfg = AlignConfig(style="mix")
         before_cn = align_line("收神兜兜==#32", cfg, next_raw="免打武器灵饰", default_sym="=")
         self.assertEqual(before_cn.text, "收神兜兜==#32")
         self.assertEqual(before_cn.status, "safe")
@@ -151,7 +151,8 @@ class TestChatAlignCore(unittest.TestCase):
         self.assertEqual(dec_out, "#c008000小丸子14.5W")
 
     def test_space_style_tail_padding_and_floor_split(self):
-        cfg = AlignConfig(style="space")
+        cfg = AlignConfig()
+        self.assertEqual(cfg.style, "space")
         self.assertEqual(smart_split_overline("豪宅绝美地板现货齐全", cfg), ["豪宅绝美地板", "现货齐全"])
         lines = [
             "#Y收4级家具25w",

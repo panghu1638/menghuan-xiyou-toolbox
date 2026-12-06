@@ -47,7 +47,7 @@ class AlignConfig:
     emoji_w: float = 22.0
     max_emoji: int = 1
     emoji_face: str = "😮"
-    style: str = "mix"        # mix | dash | eq | space | alt | custom
+    style: str = "space"      # space | mix | dash | eq | alt | custom
     custom_fill: str = "-"
     auto_split: bool = True
     fill_pos: str = "smart"   # smart | mid | tail

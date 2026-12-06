@@ -5,7 +5,7 @@
   var W = { cn:14, digit:6.5, dash:6, upperW:11, upper:10, lower:9 };
   var state = {
     cap: 97, emojiW: 22, maxEmoji: 1, emojiFace: "😮",
-    style: "mix", customFill: "-", autoSplit: true, fillPos: "smart"
+    style: "space", customFill: "-", autoSplit: true, fillPos: "smart"
   };
   // "安全线" = 一行减去最窄字符的宽度：只要多出来的空白装不下任何一个字符，下一段必然被挤到新行
   var SAFE = function(){ return Math.min(W.cn, W.digit, W.dash, W.upperW, W.upper, W.lower) || W.dash; };

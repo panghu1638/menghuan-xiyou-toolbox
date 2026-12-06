@@ -133,7 +133,7 @@ class ChatAlignerApp:
 
         self.var_topmost = tk.BooleanVar(value=False)
         self.var_auto_split = tk.BooleanVar(value=True)
-        self.var_style = tk.StringVar(value="mix")
+        self.var_style = tk.StringVar(value="space")
         self.var_custom = tk.StringVar(value="-")
         self.var_max_emoji = tk.IntVar(value=1)
         self.var_fill_pos = tk.StringVar(value="smart")
@@ -432,7 +432,7 @@ class ChatAlignerApp:
         srow = tk.Frame(b_opt, bg=C_CARD)
         srow.pack(fill="x", pady=(0, 5))
         tk.Label(srow, text="风格:", bg=C_CARD, fg=C_MUTED, font=("Microsoft YaHei UI", 8)).pack(side="left", padx=(0, 4))
-        for val, lbl in [("mix", "混搭"), ("space", "空格"), ("eq", "全="), ("dash", "全-"), ("alt", "交替"), ("custom", "自定义")]:
+        for val, lbl in [("space", "空格"), ("mix", "混搭"), ("eq", "全="), ("dash", "全-"), ("alt", "交替"), ("custom", "自定义")]:
             tk.Radiobutton(
                 srow,
                 text=lbl,
@@ -533,7 +533,7 @@ class ChatAlignerApp:
     # ---------- 配置同步 ----------
     def _sync_cfg(self):
         self.cfg.auto_split = bool(self.var_auto_split.get())
-        self.cfg.style = self.var_style.get() or "mix"
+        self.cfg.style = self.var_style.get() or "space"
         self.cfg.custom_fill = self.var_custom.get() or "-"
         self.cfg.max_emoji = max(0, min(4, int(self.var_max_emoji.get())))
         self.cfg.fill_pos = self.var_fill_pos.get() or "smart"
@@ -1000,7 +1000,7 @@ class ChatAlignerApp:
         self.var_topmost.set(bool(data.get("topmost", False)))
         self.root.attributes("-topmost", bool(self.var_topmost.get()))
         self.var_auto_split.set(bool(data.get("auto_split", True)))
-        self.var_style.set(str(data.get("style", "mix")))
+        self.var_style.set(str(data.get("style", "space")))
         self.var_custom.set(str(data.get("custom_fill", "-")))
         self.var_max_emoji.set(int(data.get("max_emoji", 1)))
         self.var_fill_pos.set(str(data.get("fill_pos", "smart")))

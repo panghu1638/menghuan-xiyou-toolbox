@@ -115,6 +115,7 @@ test("游戏内已对准喊话粘贴后按真实 6 行拆开且不乱补符号",
 
 test("行尾表情仅在下一条数字开头时补防粘连分隔符", async () => {
   const api = await loadAligner();
+  api.state.style = "mix";
 
   const beforeCn = api.alignLine("收神兜兜==#32", false, "免打武器灵饰");
   assert.equal(beforeCn.text, "收神兜兜==#32");
@@ -129,6 +130,7 @@ test("行尾表情仅在下一条数字开头时补防粘连分隔符", async ()
 
 test("未满行标记为需补齐而非已对齐，并补到不串行", async () => {
   const api = await loadAligner();
+  api.state.style = "mix";
 
   const needPad = api.alignLine("小丸子==14.5W", false, "140灵饰=380W");
   assert.equal(needPad.status, "padded");
@@ -173,6 +175,8 @@ test("未对齐长段与示例段按条目拆开，不切价格也不留孤立�
 
 test("超宽短句自动按语义拆成两行、沿用整段符号并一次产出可复制成品", async () => {
   const api = await loadAligner();
+  assert.equal(api.state.style, "space");
+  api.state.style = "mix";
   const sample =
     " #Y收4级家具=25w未开图纸==也来收大丸子=74W=收神兽诞=148W 收神兜兜==#32 狗托幸运丸买多可退 免打武器灵饰 ";
 
@@ -320,14 +324,14 @@ test("一键删表情和符号保留颜色码、小数点与逐行分段", async
   assert.equal(dec.text, "#c008000小丸子14.5W");
 });
 
-test("空格填充模式把空格放行尾不拆词且地板短句按语义拆开", async () => {
+test("默认空格填充模式把空格放行尾不拆词且地板短句按语义拆开", async () => {
   const api = await loadAligner();
+  assert.equal(api.state.style, "space");
   assert.deepEqual(Array.from(api.smartSplitOverline("豪宅绝美地板现货齐全")), [
     "豪宅绝美地板",
     "现货齐全",
   ]);
 
-  api.state.style = "space";
   const lines = [
     "#Y收4级家具25w",
     "未开图纸也来",
