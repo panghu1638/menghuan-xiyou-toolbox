@@ -249,12 +249,16 @@ test("网页版与桌面端核心引擎结果完全一致", async () => {
     const aligned = Array.from(api.alignGroups(groups, false));
     const result = aligned.map((r) => r.text).join("");
     const preview = api.chunkTokens(api.tokenize(result), api.state.cap);
+    const stripped = api.stripEmojisAndSymbols(sample);
     return {
       groups,
       texts: aligned.map((r) => r.text),
       statuses: aligned.map((r) => r.status),
       result,
       previewCount: preview.length,
+      strippedText: stripped.text,
+      strippedEmo: stripped.emojiCount,
+      strippedSym: stripped.symCount,
     };
   });
 
@@ -262,7 +266,7 @@ test("网页版与桌面端核心引擎结果完全一致", async () => {
   const pyScript = `
 import json, sys
 sys.path.insert(0, sys.argv[1])
-from chat_align_core import AlignConfig, split_input_text, align_groups, verify_preview
+from chat_align_core import AlignConfig, split_input_text, align_groups, verify_preview, strip_emojis_and_symbols
 cases = json.loads(sys.argv[2])
 cfg = AlignConfig()
 out = []
@@ -271,12 +275,16 @@ for sample in cases:
     aligned = align_groups(groups, cfg, False)
     result = "".join(r.text for r in aligned)
     rows, _ = verify_preview(aligned, result, cfg)
+    st_text, st_emo, st_sym = strip_emojis_and_symbols(sample, cfg)
     out.append({
         "groups": groups,
         "texts": [r.text for r in aligned],
         "statuses": [r.status for r in aligned],
         "result": result,
         "previewCount": len(rows),
+        "strippedText": st_text,
+        "strippedEmo": st_emo,
+        "strippedSym": st_sym,
     })
 print(json.dumps(out, ensure_ascii=False))
 `;
@@ -286,4 +294,28 @@ print(json.dumps(out, ensure_ascii=False))
   });
   const pyResults = JSON.parse(stdout);
   assert.deepEqual(pyResults, jsResults);
+});
+
+test("一键删表情和符号保留颜色码、小数点与逐行分段", async () => {
+  const api = await loadAligner();
+  const sample =
+    "#Y收4级家具=25w未开图纸==也来收大丸子=74W=收神兽诞=148W 收神兜兜==#32免打武器灵饰";
+  const res = api.stripEmojisAndSymbols(sample);
+
+  assert.equal(res.emojiCount, 1);
+  assert.equal(res.symCount, 8);
+  assert.equal(
+    res.text,
+    [
+      "#Y收4级家具25w",
+      "未开图纸也来",
+      "收大丸子74W",
+      "收神兽诞148W",
+      "收神兜兜",
+      "免打武器灵饰",
+    ].join("\n"),
+  );
+
+  const dec = api.stripEmojisAndSymbols("#c008000小丸子==14.5W-#32");
+  assert.equal(dec.text, "#c008000小丸子14.5W");
 });

@@ -10,6 +10,7 @@ from chat_align_core import (
     smart_split_overline,
     split_input_text,
     strip_all_emojis,
+    strip_emojis_and_symbols,
     verify_preview,
 )
 
@@ -128,6 +129,26 @@ class TestChatAlignCore(unittest.TestCase):
         cleaned, cnt = strip_all_emojis("#Y收神兜兜==#32140灵饰")
         self.assertEqual(cnt, 1)
         self.assertEqual(cleaned, "#Y收神兜兜==140灵饰")
+
+    def test_strip_emojis_and_symbols_preserves_lines_color_and_decimal(self):
+        cfg = AlignConfig()
+        sample = "#Y收4级家具=25w未开图纸==也来收大丸子=74W=收神兽诞=148W 收神兜兜==#32免打武器灵饰"
+        out, emo_cnt, sym_cnt = strip_emojis_and_symbols(sample, cfg)
+        self.assertEqual(emo_cnt, 1)
+        self.assertEqual(sym_cnt, 8)
+        self.assertEqual(
+            out,
+            "\n".join([
+                "#Y收4级家具25w",
+                "未开图纸也来",
+                "收大丸子74W",
+                "收神兽诞148W",
+                "收神兜兜",
+                "免打武器灵饰",
+            ]),
+        )
+        dec_out, _, _ = strip_emojis_and_symbols("#c008000小丸子==14.5W-#32", cfg)
+        self.assertEqual(dec_out, "#c008000小丸子14.5W")
 
 
 if __name__ == "__main__":

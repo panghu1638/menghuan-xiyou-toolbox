@@ -938,6 +938,28 @@
     compute();
   }
 
+  // 一键删掉所有表情码（#32 等）和填充符号（= - _ ~ 等）；先按行拆条再清理，避免原本分好行的词粘在一起
+  // 颜色码 #Y / #c008000 和价格小数点（14.5W）原样保留
+  var FILL_SYM_ONE_RE = /[-=_~—－＝]/g;
+  function stripEmojisAndSymbols(v){
+    var text = String(v || "");
+    if(!text.trim()) return { text: text, emojiCount: 0, symCount: 0 };
+    var emoCount = (text.match(/#\d+/g) || []).length;
+    var masked = text.replace(new RegExp(FORMAT_RE.source, "g"), "").replace(/#\d+/g, "");
+    var symCount = (masked.match(FILL_SYM_ONE_RE) || []).length;
+    if(!emoCount && !symCount) return { text: text, emojiCount: 0, symCount: 0 };
+
+    var groups = splitInputText(text);
+    var cleanRe = new RegExp("(?:" + FORMAT_RE.source + ")|[-=_~—－＝]+", "g");
+    var cleaned = groups.map(function(g){
+      var s = g.replace(/#(\d{2})(\d{2,})/g, "$2").replace(/#\d+/g, "");
+      s = s.replace(cleanRe, function(m){ return m.charAt(0) === "#" ? m : ""; });
+      return s.trim();
+    }).filter(function(s){ return s !== ""; });
+
+    return { text: cleaned.join("\n"), emojiCount: emoCount, symCount: symCount };
+  }
+
   if(typeof globalThis !== "undefined"){
     globalThis.__chatAligner = {
       W: W,
@@ -950,6 +972,7 @@
       autoSplit: autoSplit,
       smartSplitOverline: smartSplitOverline,
       splitInputText: splitInputText,
+      stripEmojisAndSymbols: stripEmojisAndSymbols,
       alignLine: alignLine,
       alignGroups: alignGroups,
       chunkTokens: chunkTokens,
@@ -1040,23 +1063,18 @@
     compute();
   });
 
-  // 删掉文本里所有表情码（#32 / #100 这种 #+数字）；颜色码 #Y、#c008000 是格式，不动
+  // 一键删掉所有表情码（#32 / #100）和填充符号（= - _ ~）；先拆条再清理，颜色码 #Y、小数点保留
   $("stripEmoBtn").addEventListener("click",function(){
     var v = $("input").value;
-    if(!v){ $("inputTip").innerHTML = '<span style="color:var(--sub)">输入框是空的。</span>'; return; }
-    // #32140 是 #32 和 140 粘住了：先把数字救回来，别连 140 一起删
-    var out = v.replace(/#(\d{2})(\d{2,})/g, "$2");
-    var cnt = (v.match(/#\d+/g)||[]).length;
-    if(cnt){
-      out = out.replace(/#\d+/g, "")
-             .replace(/[ \t]{2,}/g, " ")
-             .replace(/^[ \t]+|[ \t]+$/gm, "");
-      $("input").value = out;
+    if(!v.trim()){ $("inputTip").innerHTML = '<span style="color:var(--sub)">输入框是空的。</span>'; return; }
+    var res = stripEmojisAndSymbols(v);
+    if(res.emojiCount || res.symCount){
+      $("input").value = res.text;
     }
-    $("inputTip").innerHTML = cnt
-      ? '<span style="color:var(--sub)">已删掉 <b>'+cnt+'</b> 个表情码（#+数字）。颜色码 #Y 之类没动，正文一个字没改；顺手压掉了多出来的空格。'+
-        '不想让对准时又补表情，把上面「表情上限」设成 0。</span>'
-      : '<span style="color:var(--sub)">没找到表情码（#+数字），内容没动。</span>';
+    $("inputTip").innerHTML = (res.emojiCount || res.symCount)
+      ? '<span style="color:var(--sub)">已删掉 <b>'+res.emojiCount+'</b> 个表情码和 <b>'+res.symCount+'</b> 个符号（= / - 等），并按行分开保留了颜色码 #Y 和小数点。'+
+        '不想让成品再自动补表情，把下方「每条最多几个表情」设成 0。</span>'
+      : '<span style="color:var(--sub)">没找到表情码或多余符号，内容没动。</span>';
     compute();
   });
 

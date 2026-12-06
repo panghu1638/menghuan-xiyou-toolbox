@@ -26,7 +26,7 @@ from chat_align_core import (  # noqa: E402
     line_width,
     smart_split_overline,
     split_input_text,
-    strip_all_emojis,
+    strip_emojis_and_symbols,
     verify_preview,
 )
 
@@ -320,7 +320,7 @@ class ChatAlignerApp:
         bar1.pack(fill="x", pady=(8, 0))
         self._mk_btn(bar1, "📋 一键复制成品", self.copy_result, primary=True).pack(side="left", padx=(0, 6))
         self._mk_btn(bar1, "⚡ 展开成逐行", self.expand_to_lines, gold=True).pack(side="left", padx=(0, 6))
-        self._mk_btn(bar1, "🚫 删表情", self.do_strip_emojis).pack(side="left", padx=(0, 6))
+        self._mk_btn(bar1, "🚫 删表情和符号", self.do_strip_emojis).pack(side="left", padx=(0, 6))
         self._mk_btn(bar1, "🧹 压连排表情", self.do_clean_emojis).pack(side="left", padx=(0, 6))
         self._mk_btn(bar1, "清空", self.do_clear).pack(side="left")
 
@@ -878,15 +878,16 @@ class ChatAlignerApp:
         self._toast("✅ 已展开成逐行并写回输入框", C_OK_FG)
 
     def do_strip_emojis(self):
+        self._sync_cfg()
         raw = self._get_raw_input()
-        out, cnt = strip_all_emojis(raw)
-        if cnt:
+        out, emo_cnt, sym_cnt = strip_emojis_and_symbols(raw, self.cfg)
+        if emo_cnt or sym_cnt:
             self._set_raw_input(out)
             self.recompute(rebuild_rows=True)
             self._schedule_save()
-            self._toast(f"已删掉 {cnt} 个表情码（#Y 颜色码保留）", C_BLUE_FG)
+            self._toast(f"已删掉 {emo_cnt} 个表情和 {sym_cnt} 个符号（已按行保留正文和 #Y）", C_BLUE_FG)
         else:
-            self._toast("没找到表情码（#+数字）", C_MUTED)
+            self._toast("没找到表情码或多余符号", C_MUTED)
 
     def do_clean_emojis(self):
         raw = self._get_raw_input()

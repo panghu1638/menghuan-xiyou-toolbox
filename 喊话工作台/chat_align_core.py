@@ -874,6 +874,10 @@ def clean_emoji_runs(text: str) -> str:
     return EMOJI_RUN_RE.sub("#32", text or "")
 
 
+FILL_SYM_ONE_RE = re.compile(r"[-=_~—－＝]")
+STRIP_KEEP_FMT_RE = re.compile(r"(?:#[A-Za-z][0-9A-Fa-f]{6}|#[A-Za-z])|[-=_~—－＝]+")
+
+
 def strip_all_emojis(text: str) -> Tuple[str, int]:
     cnt = len(EMOJI_RE.findall(text or ""))
     if not cnt:
@@ -883,3 +887,26 @@ def strip_all_emojis(text: str) -> Tuple[str, int]:
     out = re.sub(r"[ \t]{2,}", " ", out)
     out = re.sub(r"^[ \t]+|[ \t]+$", "", out, flags=re.MULTILINE)
     return out, cnt
+
+
+def strip_emojis_and_symbols(text: str, cfg: Optional[AlignConfig] = None) -> Tuple[str, int, int]:
+    """一键删掉所有表情码和填充符号（= - _ ~ 等）；先按行拆条再清理，保留 #Y 颜色码与小数点。"""
+    src = text or ""
+    if not src.strip():
+        return src, 0, 0
+    emo_cnt = len(EMOJI_RE.findall(src))
+    masked = EMOJI_RE.sub("", FORMAT_RE.sub("", src))
+    sym_cnt = len(FILL_SYM_ONE_RE.findall(masked))
+    if not emo_cnt and not sym_cnt:
+        return src, 0, 0
+
+    use_cfg = cfg or AlignConfig()
+    groups, _ = split_input_text(src, use_cfg)
+    cleaned: List[str] = []
+    for g in groups:
+        s = EMOJI_RE.sub("", EMOJI_GLUE_RE.sub(r"\2", g))
+        s = STRIP_KEEP_FMT_RE.sub(lambda m: m.group(0) if m.group(0).startswith("#") else "", s)
+        s = s.strip()
+        if s:
+            cleaned.append(s)
+    return "\n".join(cleaned), emo_cnt, sym_cnt
