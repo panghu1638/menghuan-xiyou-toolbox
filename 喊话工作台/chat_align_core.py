@@ -29,13 +29,13 @@ WORD_CHAR_RE = re.compile(r"^[0-9A-Za-z.]$")
 CN_CHAR_RE = re.compile(r"[\u4e00-\u9fa5]")
 PRICE_UNIT_RE = re.compile(r"[Ww万]$")
 ITEM_START_RE = re.compile(r"^[收卖出售求免代甩低高换送清秒诚长全特]")
-CLAUSE_START_RE = re.compile(r"^[收卖出售求免代甩买清换送秒找诚长低高另也还可包带满直立全单双一]")
+CLAUSE_START_RE = re.compile(r"^[收卖出售求免代甩买清换送秒找诚长低高另也还可包带满直立全单双一现]")
 SPLIT_SPACE_RE = re.compile(r"[\s\u200b\ufeff]+")
 EMOJI_RUN_RE = re.compile(r"(?:#\d+[ ]*){2,}")
 EMOJI_GLUE_RE = re.compile(r"#(\d{2})(\d{2,})")
 
 KEEP_WORDS = (
-    "灵饰", "武器", "装备", "环装", "家具", "图纸", "丸子", "幸运",
+    "灵饰", "武器", "装备", "环装", "家具", "图纸", "地板", "现货", "丸子", "幸运",
     "神兽", "兜兜", "玉魄", "无级别", "一条龙", "买多", "可退",
     "高价", "低价", "免费", "打造", "强化", "各类", "各种", "狗托",
 )
@@ -388,7 +388,7 @@ def pad_with(
     us = fill_units(f, next_starts_digit)
     emos = [u for u in us if u.startswith("#") and len(u) > 1 and u[1].isdigit()]
     syms = [u for u in us if u not in emos]
-    if cfg.fill_pos == "tail" or pos < 0:
+    if cfg.style == "space" or cfg.fill_pos == "tail" or pos < 0:
         return line + tail + "".join(syms) + "".join(emos)
     if cfg.fill_pos == "mid":
         k = len(syms)

@@ -150,6 +150,25 @@ class TestChatAlignCore(unittest.TestCase):
         dec_out, _, _ = strip_emojis_and_symbols("#c008000小丸子==14.5W-#32", cfg)
         self.assertEqual(dec_out, "#c008000小丸子14.5W")
 
+    def test_space_style_tail_padding_and_floor_split(self):
+        cfg = AlignConfig(style="space")
+        self.assertEqual(smart_split_overline("豪宅绝美地板现货齐全", cfg), ["豪宅绝美地板", "现货齐全"])
+        lines = [
+            "#Y收4级家具25w",
+            "未开图纸也来",
+            "收大丸子74W",
+            "收神兽诞148W",
+            "高价收神兜兜",
+            "免打武器灵饰",
+        ]
+        aligned = align_groups(lines, cfg)
+        self.assertEqual(aligned[0].text, "#Y收4级家具25w ")
+        self.assertEqual(aligned[2].text, "收大丸子74W  ")
+        self.assertEqual(aligned[-1].text, "免打武器灵饰")
+        joined = "".join(r.text for r in aligned)
+        roundtrip, _ = split_input_text(joined, cfg)
+        self.assertEqual(roundtrip, lines)
+
 
 if __name__ == "__main__":
     unittest.main()

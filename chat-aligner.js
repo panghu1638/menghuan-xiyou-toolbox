@@ -214,7 +214,8 @@
     if(!f && !tail) return line;
     var us = fillUnits(f, nextStartsDigit !== false), emos=[], syms=[];
     us.forEach(function(u){ (/^#\d+/.test(u) ? emos : syms).push(u); });
-    if(state.fillPos === "tail" || pos < 0) return line + tail + syms.join("") + emos.join("");
+    // 空格填充一律放行尾，避免插在名称和价格中间（且再次粘回也能自然分条）
+    if(state.style === "space" || state.fillPos === "tail" || pos < 0) return line + tail + syms.join("") + emos.join("");
     var k;
     if(state.fillPos === "mid") k = syms.length;
     else{
@@ -412,8 +413,8 @@
     return out;
   }
 
-  var CLAUSE_START_RE = /^[收卖出售求免代甩买清换送秒找诚长低高另也还可包带满直立全单双一]/;
-  var KEEP_WORDS = ["灵饰","武器","装备","环装","家具","图纸","丸子","幸运","神兽","兜兜","玉魄","无级别","一条龙","买多","可退","高价","低价","免费","打造","强化","各类","各种","狗托"];
+  var CLAUSE_START_RE = /^[收卖出售求免代甩买清换送秒找诚长低高另也还可包带满直立全单双一现]/;
+  var KEEP_WORDS = ["灵饰","武器","装备","环装","家具","图纸","地板","现货","丸子","幸运","神兽","兜兜","玉魄","无级别","一条龙","买多","可退","高价","低价","免费","打造","强化","各类","各种","狗托"];
   function breaksKeepWord(atoms, c){
     var left = (c >= 2 ? atoms[c-2].text : "") + atoms[c-1].text;
     var right = atoms[c].text + (c + 1 < atoms.length ? atoms[c+1].text : "");

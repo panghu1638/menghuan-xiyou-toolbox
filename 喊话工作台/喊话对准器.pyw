@@ -432,7 +432,7 @@ class ChatAlignerApp:
         srow = tk.Frame(b_opt, bg=C_CARD)
         srow.pack(fill="x", pady=(0, 5))
         tk.Label(srow, text="风格:", bg=C_CARD, fg=C_MUTED, font=("Microsoft YaHei UI", 8)).pack(side="left", padx=(0, 4))
-        for val, lbl in [("mix", "智能混搭"), ("eq", "全="), ("dash", "全-"), ("alt", "交替"), ("custom", "自定义")]:
+        for val, lbl in [("mix", "混搭"), ("space", "空格"), ("eq", "全="), ("dash", "全-"), ("alt", "交替"), ("custom", "自定义")]:
             tk.Radiobutton(
                 srow,
                 text=lbl,

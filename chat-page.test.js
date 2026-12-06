@@ -319,3 +319,32 @@ test("一键删表情和符号保留颜色码、小数点与逐行分段", async
   const dec = api.stripEmojisAndSymbols("#c008000小丸子==14.5W-#32");
   assert.equal(dec.text, "#c008000小丸子14.5W");
 });
+
+test("空格填充模式把空格放行尾不拆词且地板短句按语义拆开", async () => {
+  const api = await loadAligner();
+  assert.deepEqual(Array.from(api.smartSplitOverline("豪宅绝美地板现货齐全")), [
+    "豪宅绝美地板",
+    "现货齐全",
+  ]);
+
+  api.state.style = "space";
+  const lines = [
+    "#Y收4级家具25w",
+    "未开图纸也来",
+    "收大丸子74W",
+    "收神兽诞148W",
+    "高价收神兜兜",
+    "豪宅绝美地板",
+    "货齐全超划算",
+    "铺上档次翻倍",
+    "狗托丸子可退",
+    "免打武器灵饰",
+  ];
+  const aligned = Array.from(api.alignGroups(lines, false));
+  assert.equal(aligned[0].text, "#Y收4级家具25w ");
+  assert.equal(aligned[2].text, "收大丸子74W  ");
+  assert.equal(aligned[4].text, "高价收神兜兜 ");
+  assert.equal(aligned[9].text, "免打武器灵饰");
+  const joined = aligned.map((r) => r.text).join("");
+  assert.deepEqual(Array.from(api.splitInputText(joined)), lines);
+});
