@@ -9,6 +9,8 @@
   - `chat-aligner.js`
   - `chat.css`
   - 测试：`chat-page.test.js`
+- **桌面单文件网页版**（若存在，需同步重生成）：
+  - `C:\Users\zzz\Desktop\梦幻西游喊话对准器.html`
 - **桌面软件版**（桌面快捷方式 `C:\Users\zzz\Desktop\喊话对准器.lnk`）：
   - `喊话工作台/chat_align_core.py`
   - `喊话工作台/喊话对准器.pyw`
