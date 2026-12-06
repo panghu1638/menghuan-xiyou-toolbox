@@ -603,6 +603,144 @@
   color: var(--muted);
 }
 
+.cx-main .mini.danger:hover {
+  border-color: var(--err);
+  color: var(--err);
+  background: var(--err-bg);
+}
+
+.cx-main .row-in {
+  width: 100%;
+  min-width: 10rem;
+  height: 1.95rem;
+  padding: 0 0.5rem;
+  border: 1px solid transparent;
+  border-radius: 0.45rem;
+  background: var(--panel-tint);
+  outline: none;
+  transition: 0.14s;
+}
+
+.cx-main .row-in:hover {
+  border-color: var(--line-strong);
+}
+
+.cx-main .row-in:focus {
+  border-color: var(--green);
+  background: #fff;
+  box-shadow: 0 0 0 2px rgba(47, 125, 106, 0.12);
+}
+
+.cx-main .acts-col {
+  width: 1%;
+  white-space: nowrap;
+  text-align: right;
+}
+
+.cx-main .row-acts {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+}
+
+.cx-main .add-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.5rem;
+  margin-top: 0.75rem;
+}
+
+/* ---------- 游戏内折行预览 ---------- */
+.cx-main .preview-box {
+  margin-top: 0.95rem;
+  padding: 0.85rem 1rem;
+  border: 1px solid var(--line);
+  border-radius: 0.8rem;
+  background: var(--panel-tint);
+}
+
+.cx-main .preview-hd {
+  margin-bottom: 0.55rem;
+  color: var(--green-deep);
+  font-size: 0.8rem;
+  font-weight: 700;
+}
+
+.cx-main .preview-empty {
+  color: var(--muted);
+  font-size: 0.78rem;
+}
+
+.cx-main .preview-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+}
+
+.cx-main .pv-row {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  padding: 0.35rem 0.65rem;
+  border: 1px solid #e3efe9;
+  border-radius: 0.55rem;
+  background: #fff;
+}
+
+.cx-main .pv-row.pv-bad {
+  border-color: #f3c4c9;
+  background: var(--err-bg);
+}
+
+.cx-main .pv-idx {
+  width: 1.4rem;
+  color: var(--muted);
+  font-size: 0.72rem;
+  text-align: right;
+  flex: 0 0 auto;
+}
+
+.cx-main .pv-text {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.cx-main .pv-meta {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  flex: 0 0 auto;
+}
+
+.cx-main .pv-bar {
+  display: inline-block;
+  width: 64px;
+  height: 6px;
+  border-radius: 99px;
+  background: #e8f1ed;
+  overflow: hidden;
+}
+
+.cx-main .pv-bar > span {
+  display: block;
+  height: 100%;
+  border-radius: 99px;
+  background: var(--green);
+}
+
+.cx-main .pv-row.pv-bad .pv-bar > span {
+  background: var(--err);
+}
+
+.cx-main .pv-w {
+  min-width: 4.5rem;
+  text-align: right;
+  font-family: "SFMono-Regular", "Courier New", monospace;
+  font-size: 0.72rem;
+  color: var(--muted);
+}
+
 .cx-page-footer {
   margin: 2.2rem 0 0;
   color: var(--muted);

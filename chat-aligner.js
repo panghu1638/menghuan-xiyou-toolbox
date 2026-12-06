@@ -9,8 +9,9 @@
   };
   // "安全线" = 一行减去最窄字符的宽度：只要多出来的空白装不下任何一个字符，下一段必然被挤到新行
   var SAFE = function(){ return Math.min(W.cn, W.digit, W.dash, W.upperW, W.upper, W.lower) || W.dash; };
+  var SAFE_MARGIN = 4;                // 按下一条首字宽判断换行时预留 4px 字体误差余量
   var THIN = 48;                      // 缺口超过这么多 px 就算"这段太空"，八成是被空格切碎的半句话
-  var $ = function(id){ return document.getElementById(id); };
+  var $ = function(id){ return typeof document !== "undefined" ? document.getElementById(id) : null; };
 
   function isFullwidth(code){
     return (code>=0x1100 && (code<=0x115f || code===0x2329 || code===0x232a ||
@@ -67,52 +68,84 @@
   function lineWidth(line){ return tokensWidth(tokenize(line)); }
   function fmtW(v){ return (Math.round(v*10)/10).toString(); }
 
-  // 一条占到多少 px 才算"必然换行"：留白小于最窄字符(6px)即可
+  // 一条占到多少 px 才算"必然换行"：
+  // ① 留白小于最窄字符(6px)，无论下一条首字是什么都塞不进来；
+  // ② 当前宽 + 下一条首字宽 > 行宽 + 安全余量(4px)，游戏内必然在条间换行
   function isSafe(w){ return w > state.cap - SAFE() - 0.01; }
+  function firstVisibleWidth(line){
+    if(!line) return 0;
+    var ts = tokenize(line);
+    for(var i=0;i<ts.length;i++){
+      if(ts[i].type==="fmt") continue;
+      if(ts[i].type==="emoji") return ts[i].width;
+      var arr = Array.from(ts[i].text);
+      if(arr.length) return pxOf(arr[0]);
+    }
+    return 0;
+  }
+  function isSafeFor(w, nextFirstW){
+    if(isSafe(w)) return true;
+    if(nextFirstW > 0 && w + nextFirstW > state.cap + SAFE_MARGIN - 0.01) return true;
+    return false;
+  }
+
+  // 整条喊话占主导的符号（= 还是 -），混搭模式下没有自带符号的行会沿用它，整段风格统一
+  var defaultSym = "-";
+  function detectDefaultSym(gs){
+    var eq = 0, da = 0;
+    (gs || []).forEach(function(g){
+      var t = String(g || "").replace(/#[A-Za-z][0-9A-Fa-f]{6}|#[A-Za-z]|#\d+/g, "");
+      eq += (t.match(/=/g) || []).length;
+      da += (t.match(/-/g) || []).length;
+    });
+    return eq > da ? "=" : "-";
+  }
 
   /* ================= 填充 ================= */
-  function fillString(gap, base){
+  function fillString(gap, base, nextStartsDigit, minGap){
     if(gap <= 0.2) return "";
-    var st=state.style, s="", left=gap, i, n;
+    var st=state.style, s="", left=gap, needLeft=(minGap!==undefined && minGap!==null) ? Math.min(gap, Math.max(0, minGap)) : gap, i, n;
     var had = (base ? (String(base).match(/#\d+/g)||[]).length : 0);
     var quota = (st==="mix" || st==="emoji" || st==="custom") ? Math.max(0, state.maxEmoji - had) : 0;
 
-    // 表情后面必须紧跟一个分隔符：否则下一条若以数字开头，会粘成 #32140 被游戏当表情吃掉
-    var sep = fillCharFor(base, st) || "-";
-    var EMO = state.emojiW + W.dash;
-    // 表情配额：缺口够"表情 + 分隔符"才放
+    // 下一条以数字开头时，表情后必须紧跟一个分隔符，防止粘成 #32140 被游戏吃掉
+    var sep = fillCharFor(base, st) || defaultSym;
+    var needSep = (nextStartsDigit !== false);
+    var EMO = state.emojiW + (needSep ? W.dash : 0);
+    // 表情配额：缺口够"表情(+分隔符)"且还需要补宽才放
     if(st!=="space" && st!=="custom"){
-      while(quota>0 && left >= EMO - 0.01){
-        s += "#32" + sep; left -= EMO; quota--;
+      while(quota>0 && needLeft > 0.2 && left >= EMO - 0.01){
+        s += "#32" + (needSep ? sep : ""); left -= EMO; needLeft -= EMO; quota--;
       }
     }
     // 自定义字符
     if(st==="custom" && state.customFill){
       var isEmo = /#\d+/.test(state.customFill);          // 自定义里写表情码时也要受配额限制
-      var glued = isEmo && /\d$/.test(state.customFill);  // 结尾是数字 → 自己再补一个分隔
+      var glued = isEmo && /\d$/.test(state.customFill) && needSep;  // 结尾是数字且下条数字开头 → 补分隔
       var uw = lineWidth(state.customFill) + (glued ? W.dash : 0), g=0;
       if(uw > 0){
-        while(left >= uw - 0.01 && g++ < 300){
+        while(needLeft > 0.2 && left >= uw - 0.01 && g++ < 300){
           if(isEmo && quota <= 0) break;
-          s += state.customFill + (glued ? sep : ""); left -= uw;
+          s += state.customFill + (glued ? sep : ""); left -= uw; needLeft -= uw;
           if(isEmo) quota--;
         }
       }
     }
-    // 其余用 6px 单元补 —— 同一排只用一种符号
+    // 其余用 6px 单元补 —— 补到刚好稳稳换行即可，不多塞无谓的符号
     var sym = fillCharFor(base, st);
-    n = Math.floor((left + 0.01) / W.dash);
+    var maxN = Math.floor((left + 0.01) / W.dash);
+    n = needLeft > 0.2 ? Math.min(maxN, Math.ceil((needLeft - 0.01) / W.dash)) : 0;
     for(i=0;i<n;i++){
       if(st==="eq") s += "=";
       else if(st==="space") s += " ";
       else if(st==="alt") s += (i%2===0 ? "=" : "-");
-      else if(st==="custom") s += (sym || "-");
-      else s += sym;                                   // mix：跟这条原文同一种符号
+      else if(st==="custom") s += (sym || defaultSym);
+      else s += sym;                                   // mix：跟这条原文或整段主符号保持一致
     }
     return s;
   }
 
-  // 这条该用哪种填充符号：原文已经有 = 就用 =，已经只有 - 就用 -，都没有才用 -
+  // 这条该用哪种填充符号：原文已经有 = 就用 =，已经只有 - 就用 -，都没有则沿用整段主符号
   function fillCharFor(base, st){
     if(st==="eq") return "=";
     if(st==="space") return " ";
@@ -121,7 +154,8 @@
     if(st==="alt") return null;
     var t = String(base||"").replace(/#[A-Za-z][0-9A-Fa-f]{6}|#[A-Za-z]|#\d+/g, "");
     if(/=/.test(t)) return "=";      // 原文里有等号，就整排用等号（读起来像"项目 = 价格"）
-    return "-";
+    if(/-/.test(t)) return "-";
+    return defaultSym;
   }
 
   // 一排只用一种符号：把这条里所有的 - / = 都换成同一种（两者都是 6px，宽度不变）
@@ -152,35 +186,35 @@
     if(!/[\u4e00-\u9fa5A-Za-z]/.test(head)) return -1;   // 前面只有符号（如 "==5W"）就别插手
     return last.index;
   }
-  // 填充串拆成"单元"：#32 连同紧跟的分隔符算一个整体，其它一字符一个
-  function fillUnits(f){
+  // 填充串拆成"单元"：需要防数字粘连时，#32 连同紧跟的分隔符算一个整体，其它一字符一个
+  function fillUnits(f, keepEmoSep){
     var out=[], i=0, n=f.length, m;
     while(i<n){
       m = /^#\d+/.exec(f.slice(i));
       if(m){
         var u = m[0]; i += u.length;
-        if(i<n && /[-= ]/.test(f.charAt(i))){ u += f.charAt(i); i++; }  // 分隔符跟着表情走，别被排到它前面
+        if(keepEmoSep && i<n && /[-= ]/.test(f.charAt(i))){ u += f.charAt(i); i++; }
         out.push(u);
       }else{ out.push(f.charAt(i)); i++; }
     }
     return out;
   }
-  // 补满一条：新补的符号往名称后塞，表情一律留行尾（自带 - 分隔，防数字粘连）
+  // 补满一条：新补的符号往名称后塞，表情一律留行尾（必要时带分隔，防数字粘连）
   // carry = 你原来就写在行尾的那串符号，原地保留不动，免得每点一次就左右抖一次
-  function padWith(line, gap, carry, base, force){
+  function padWith(line, gap, carry, base, force, nextStartsDigit, minGap){
     var pos = midPos(line);
     // 一键对准：名称后本来就有 2 个以上符号，就别再把尾部那串搬过来堆成一坨
     if(force && pos >= 0){
       var pre = line.slice(0,pos), mm = (pre.match(/[-=]+$/) || [""])[0].length;
       if(mm >= 2) force = false;
     }
-    var f = fillString(gap, base || (line + (carry || "")));
+    var f = fillString(gap, base || (line + (carry || "")), nextStartsDigit, minGap);
     if(force) f = (carry || "") + f;        // 一键对准：连旧尾部符号一起重新分配
     var tail = force ? "" : (carry || "");
     if(!f && !tail) return line;
-    if(state.fillPos === "tail" || pos < 0) return line + tail + f;
-    var us = fillUnits(f), emos=[], syms=[];
+    var us = fillUnits(f, nextStartsDigit !== false), emos=[], syms=[];
     us.forEach(function(u){ (/^#\d+/.test(u) ? emos : syms).push(u); });
+    if(state.fillPos === "tail" || pos < 0) return line + tail + syms.join("") + emos.join("");
     var k;
     if(state.fillPos === "mid") k = syms.length;
     else{
@@ -192,23 +226,36 @@
            syms.slice(k).join("") + emos.join("") + tail;
   }
 
+  function targetWidthFor(nextFirstW){
+    if(nextFirstW > 0){
+      return Math.min(state.cap, Math.max(state.cap - 8, state.cap - nextFirstW + SAFE_MARGIN));
+    }
+    return state.cap;
+  }
+
   /* ================= 单条对准 ================= */
-  function alignLine(orig0, force){
+  function alignLine(orig0, force, nextRaw){
     var orig = fixEmojiGlue(orig0);
+    var origW = lineWidth(orig);
+    var nextFirstW = firstVisibleWidth(nextRaw);
+    var nextStartsDigit = !!(nextRaw && /^\d/.test(nextRaw));
     // 一排只用一种符号：先把这条里 - / = 统一（宽度不变），原文列仍显示你写的样子
     var line = orig;
     if(state.style==="mix" || state.style==="dash" || state.style==="eq"){
       line = unifySymbol(orig, fillCharFor(orig, state.style));
     }
-    var cap=state.cap, w=lineWidth(line);
-    // 行尾的表情码后面接的是下一条，下一条若以数字开头就会粘成 #32140 → 补个分隔符；实在补不下就撤掉这个表情
+    var cap=state.cap;
+    // 只有下一条以数字开头时，行尾的表情码才会粘成 #32140 → 补个分隔符；下一条是汉字/符号则不必多管
+    var emojiGuarded = false;
     var te = line.match(/#\d+$/);
-    if(te){
+    if(te && nextStartsDigit){
       if(lineWidth(line) + W.dash <= cap + 0.01){
         var sc = fillCharFor(line, state.style);
-        line += (sc && sc !== " " ? sc : "-");
+        line += (sc && sc !== " " ? sc : defaultSym);
+        emojiGuarded = true;
       }else{
         line = line.slice(0, line.length - te[0].length);
+        emojiGuarded = true;
       }
     }
     // 把原来补在行尾的那串 - / = 收回来，等会儿按"补在哪"重新分配（宽度不变）
@@ -218,12 +265,20 @@
       line = line.slice(0, line.length - carry.length);
     }
     var wc = lineWidth(carry), w0 = lineWidth(line);
-    w = w0 + wc;
+    var w = w0 + wc;
     if(w <= cap + 0.01){
-      var txt = padWith(line, cap - w0 - wc, carry, line + carry, force);
+      // 已经能在下一条之前稳稳换行（且无需防数字粘连）→ 保持原样，不再硬塞符号以免撑爆
+      if(isSafeFor(w, nextFirstW)){
+        return { src:orig, core:line + carry, text:line + carry, width:w, orig:origW,
+                 status: emojiGuarded ? "padded" : "safe", underSafe:false, over:0 };
+      }
+      var minGap = Math.max(0, targetWidthFor(nextFirstW) - w);
+      var txt = padWith(line, cap - w, carry, line + carry, force, nextStartsDigit, minGap);
       var nw = lineWidth(txt);
-      return { src:orig, core:line + carry, text:txt, width:nw, orig:w,
-               status: isSafe(nw) ? "safe" : "padded", over:0 };
+      var changed = (txt !== (line + carry)) || emojiGuarded;
+      return { src:orig, core:line + carry, text:txt, width:nw, orig:origW,
+               status: changed ? "padded" : (isSafeFor(nw, nextFirstW) ? "safe" : "padded"),
+               underSafe: !isSafeFor(nw, nextFirstW), over:0 };
     }
     // 超了：只删填充类（空格 / - / = / 表情），绝不删正文
     var s=line + carry, over=w-cap, guard=0;
@@ -250,10 +305,16 @@
       if(t2m && hasInfo(s2.slice(0, s2.length - t2m[0].length))){
         c2 = t2m[0]; s2 = s2.slice(0, s2.length - c2.length);
       }
-      var t2 = padWith(s2, cap - lineWidth(s2) - lineWidth(c2), c2, s, force);
-      return { src:orig, core:s2 + c2, text:t2, width:lineWidth(t2), orig:w, status:"trimmed", over:0 };
+      var minGap2 = Math.max(0, targetWidthFor(nextFirstW) - nw2);
+      var t2 = isSafeFor(nw2, nextFirstW)
+        ? (s2 + c2)
+        : padWith(s2, cap - lineWidth(s2) - lineWidth(c2), c2, s, force, nextStartsDigit, minGap2);
+      var t2w = lineWidth(t2);
+      return { src:orig, core:s2 + c2, text:t2, width:t2w, orig:origW, status:"trimmed",
+               underSafe: !isSafeFor(t2w, nextFirstW), over:0 };
     }
-    return { src:orig, core:s, text:s, width:nw2, orig:w, status:"over", over:nw2-cap };
+    // 删掉填充仍超宽：说明正文自己就超过一行，不要破坏用户原文里的 = / - / 表情
+    return { src:orig, core:orig, text:orig, width:origW, orig:origW, status:"over", underSafe:false, over:origW-cap };
   }
 
   // 参考写法：先删填充，再从尾巴收字，最后补满
@@ -269,51 +330,75 @@
   }
 
   /* ================= 整段自动拆条 ================= */
-  // 过长的一段，按行宽切成几条；优先断在 - = 空格 #32 之后（那通常就是原本的分条点）
+  // 过长的一段，按游戏真实 97px 折行边界切成多条：
+  // 保留已对准的“名称=价格”整行，不把价格从名称上硬劈开；仅在词中间或“价格+符号”后回退
   function splitAtoms(group){
     var atoms=[];
     tokenize(group).forEach(function(t){
       if(t.type==="emoji" || t.type==="fmt"){
-        atoms.push({text:t.text, w:t.width, fill:(t.type==="emoji")});
+        atoms.push({text:t.text, w:t.width, fill:(t.type==="emoji"), type:t.type});
       }else{
         Array.from(t.text).forEach(function(ch){
-          atoms.push({text:ch, w:pxOf(ch), fill:/[ =\-]/.test(ch)});
+          atoms.push({text:ch, w:pxOf(ch), fill:/[ =\-]/.test(ch), type:"char"});
         });
       }
     });
     return atoms;
   }
   function isWordChar(a){ return !!a && a.text.length===1 && /[0-9A-Za-z.]/.test(a.text); }
+  function isCnChar(a){ return !!a && /[\u4e00-\u9fa5]/.test(a.text); }
+  function isPriceUnit(a){ return !!a && /[Ww万]$/.test(a.text); }
+  var ITEM_START_RE = /^[收卖出售求免代甩低高换送清秒诚长全特]/;
   var lastHardCuts = 0;              // 这次拆条有几处是"硬切"（把一个词劈开了）
   function autoSplit(group){
     var atoms = splitAtoms(group), out=[], i=0;
     while(i < atoms.length){
+      // 拆到下一行时，去掉行首残留的纯分隔符（以及夹在分隔符之间的纯表情填充，如 100W-#32-小丸子）
+      if(i > 0){
+        var prevFill = atoms[i-1].fill;
+        while(i < atoms.length && atoms[i].type === "char" && atoms[i].fill) i++;
+        if(prevFill && i < atoms.length && atoms[i].type === "emoji"){
+          var look = i;
+          while(look < atoms.length && atoms[look].type === "emoji") look++;
+          if(look < atoms.length && atoms[look].type === "char" && atoms[look].fill){
+            while(look < atoms.length && atoms[look].type === "char" && atoms[look].fill) look++;
+            i = look;
+          }
+        }
+        if(i >= atoms.length) break;
+      }
+
       var j=i, w=0;
       while(j<atoms.length && w + atoms[j].w <= state.cap + 0.01){ w += atoms[j].w; j++; }
+      // 行尾 0 宽颜色码（#Y 等）留给下一条开头，不挂在上一条末尾
+      while(j > i && j < atoms.length && atoms[j-1].type === "fmt") j--;
       if(j >= atoms.length){ out.push(atoms.slice(i).map(function(a){return a.text;}).join("")); break; }
 
-      // ① 下一个字是数字（典型的 55W 这种价格）：只差一点点就把尾部多余的填充符号丢掉，别把价格整条挤到下一行
-      //    只丢掉"刚好放得下"的那么多，能留几个减号就留几个
       if(j === i){ j = i+1; }                                  // 单个字符就比一行宽（异常）
       else if(isWordChar(atoms[j-1]) && isWordChar(atoms[j])){
-        // 切在两个字母数字之间：只有把"词"劈开了才要退回去
-        // 但如果前一个字正好是 W / 万（价格单位），说明 55W 已经写完整了，这里就是两条广告的边界，可以切
-        if(!/[Ww万]$/.test(atoms[j-1].text)){
+        // 切在两个字母数字之间：如果前一个字是 W/w/万（如 250W|140），已是两条边界；否则退回词首，且跨不过前面的价格单位
+        if(!isPriceUnit(atoms[j-1])){
           var k2=j;
-          while(k2>i+1 && isWordChar(atoms[k2-1])) k2--;
+          while(k2>i+1 && isWordChar(atoms[k2-1]) && !isPriceUnit(atoms[k2-1])) k2--;
           if(k2>i) j=k2;
         }
-      }else if(!atoms[j-1].fill){
-        // 往回收一段，找一个"填充字符之后"的断点（那通常就是原本的分条点），宁可多条减号也不切断词语
+      }else if(isCnChar(atoms[j-1]) && isCnChar(atoms[j])){
+        // 切在两个汉字之间（可能是未对准文本被劈开了词，如 大丸子=74W-神|兽诞）：
+        // 只有前面存在“价格/表情 + 填充符”的明确条目结束点，才回退到那里；绝不劈开内部的“名称=价格”或“未开图纸==也来”
         var k=j, sum=0;
         while(k>i+1 && !atoms[k-1].fill) k--;
         if(k>i+1){
-          for(var q3=i;q3<k;q3++) sum += atoms[q3].w;
-          if(sum >= state.cap*0.5) j=k;
+          var p=k-1;
+          while(p>=i && atoms[p].fill && atoms[p].type!=="emoji") p--;
+          var isItemEnd = p>=i && (atoms[p].type==="emoji" || /[Ww万0-9]$/.test(atoms[p].text));
+          if(isItemEnd){
+            for(var q3=i;q3<k;q3++) sum += atoms[q3].w;
+            if(sum >= state.cap*0.5) j=k;
+          }
         }
       }
-      // ② 切点落在两个中文字之间 = 这个词被劈开了，记一笔好提示用户「用空格分条」
-      if(j<atoms.length && /[\u4e00-\u9fa5]/.test(atoms[j-1].text) && /[\u4e00-\u9fa5]/.test(atoms[j].text)) lastHardCuts++;
+      // 切点落在两个汉字之间且下一字不像新条目开头 = 可能把词劈开了，提示用户确认
+      if(j<atoms.length && isCnChar(atoms[j-1]) && isCnChar(atoms[j]) && !ITEM_START_RE.test(atoms[j].text)) lastHardCuts++;
       out.push(atoms.slice(i,j).map(function(a){return a.text;}).join(""));
       i = j;
     }
@@ -327,8 +412,72 @@
     return out;
   }
 
+  var CLAUSE_START_RE = /^[收卖出售求免代甩买清换送秒找诚长低高另也还可包带满直立全单双一]/;
+  var KEEP_WORDS = ["灵饰","武器","装备","环装","家具","图纸","丸子","幸运","神兽","兜兜","玉魄","无级别","一条龙","买多","可退","高价","低价","免费","打造","强化","各类","各种","狗托"];
+  function breaksKeepWord(atoms, c){
+    var left = (c >= 2 ? atoms[c-2].text : "") + atoms[c-1].text;
+    var right = atoms[c].text + (c + 1 < atoms.length ? atoms[c+1].text : "");
+    var pair = atoms[c-1].text + atoms[c].text;
+    for(var i=0; i<KEEP_WORDS.length; i++){
+      var w = KEEP_WORDS[i];
+      if(w.length === 2 && pair === w) return true;
+      if(w.length === 3 && ((left + atoms[c].text) === w || (atoms[c-1].text + right) === w)) return true;
+    }
+    return false;
+  }
+  function trimFillerWidth(s){
+    var stripped = String(s).replace(/#\d+/g, "").replace(/[ =\-]/g, "");
+    return lineWidth(stripped);
+  }
+  // 智能把单条超宽句（如“狗托幸运丸买多可退”）拆成语义自然、长短均衡的两行，不删字
+  function smartSplitOverline(line){
+    var cap = state.cap;
+    if(lineWidth(line) <= cap + 0.01) return [line];
+    var atoms = splitAtoms(line), out = [], i = 0;
+    while(i < atoms.length){
+      if(i > 0){
+        while(i < atoms.length && atoms[i].type === "char" && atoms[i].fill) i++;
+        if(i >= atoms.length) break;
+      }
+      var remW = 0;
+      for(var q = i; q < atoms.length; q++) remW += atoms[q].w;
+      if(remW <= cap + 0.01){
+        out.push(atoms.slice(i).map(function(a){ return a.text; }).join(""));
+        break;
+      }
+      var maxJ = i, acc = 0;
+      while(maxJ < atoms.length && acc + atoms[maxJ].w <= cap + 0.01){ acc += atoms[maxJ].w; maxJ++; }
+      if(maxJ === i) maxJ = i + 1;
+
+      var minLines = Math.ceil(remW / cap);
+      var idealW = remW / minLines;
+      var bestC = maxJ, bestScore = -1e9, curW = 0;
+      for(var c = i + 1; c <= maxJ; c++){
+        curW += atoms[c - 1].w;
+        if(c >= atoms.length) break;
+        if(atoms[c - 1].type === "fmt") continue;
+        var rightW = remW - curW;
+        var score = (Math.ceil(rightW / cap) > (minLines - 1)) ? -200 : 0;
+        var prev = atoms[c - 1], next = atoms[c];
+        if(isWordChar(prev) && isWordChar(next) && !isPriceUnit(prev)) score -= 300;
+        if(prev.type === "char" && prev.fill && /[0-9]/.test(next.text)) score -= 120;
+        if(prev.type === "emoji") score += 100;
+        else if(isPriceUnit(prev)) score += 95;
+        else if(prev.type === "char" && prev.fill && !/[0-9]/.test(next.text)) score += 80;
+        if(CLAUSE_START_RE.test(next.text)) score += 65;
+        if(breaksKeepWord(atoms, c)) score -= 50;
+        if(curW < 24 || rightW < 24) score -= 90;
+        score -= Math.abs(curW - idealW) * 0.6;
+        if(score > bestScore){ bestScore = score; bestC = c; }
+      }
+      out.push(atoms.slice(i, bestC).map(function(a){ return a.text; }).join(""));
+      i = bestC;
+    }
+    return out.filter(function(s){ return s.trim() !== ""; });
+  }
+
   /* ================= 分组 ================= */
-  function splitGroups(line){ return line.split(/\s+/).filter(function(s){ return s!==""; }); }
+  function splitGroups(line){ return line.split(/[\s\u200B\uFEFF]+/).filter(function(s){ return s!==""; }); }
   // 去掉颜色码、表情码、填充符号后还剩什么 —— 只剩这些的段不算一条信息
   function stripAll(g){
     return String(g).replace(new RegExp(FORMAT_RE.source,"g"), "")
@@ -336,16 +485,22 @@
   }
   function hasInfo(g){ return stripAll(g) !== ""; }
   var lastDropped = 0;               // 这次被丢掉几个"塞不下的纯表情/符号碎片"
-  function currentGroups(){
-    var raw=$("input").value.replace(/\r/g,""), out=[];
+  var lastSmartSplits = 0;           // 这次有几条超宽短句被智能拆成了两行
+  function splitInputText(rawText){
+    var raw = String(rawText || "").replace(/\r/g, ""), out = [];
     lastDropped = 0;
     lastHardCuts = 0;
+    lastSmartSplits = 0;
     raw.split("\n").forEach(function(l){
       var segs=[];
       splitGroups(l).forEach(function(g){
-        // 只有"明显是一整段"（超过 1.5 行）才自动拆；只超一点点的留给你自己微调
-        if(state.autoSplit && lineWidth(g) > state.cap * 1.5){
+        var gw = lineWidth(g);
+        if(state.autoSplit && gw > state.cap * 1.5){
           autoSplit(g).forEach(function(p){ segs.push(p); });
+        }else if(state.autoSplit && gw > state.cap + 0.01 && trimFillerWidth(g) > state.cap + 0.01){
+          var parts = smartSplitOverline(g);
+          if(parts.length > 1) lastSmartSplits++;
+          parts.forEach(function(p){ segs.push(p); });
         }else{
           segs.push(g);
         }
@@ -375,6 +530,9 @@
       gl.forEach(function(g){ out.push(g); });
     });
     return out;
+  }
+  function currentGroups(){
+    return splitInputText($("input").value);
   }
 
   /* ================= 折行模拟 ================= */
@@ -431,59 +589,143 @@
 
   /* ================= 主流程 ================= */
   var items=[];
+  function stripFmt(s){ return String(s||"").replace(new RegExp(FORMAT_RE.source,"g"), ""); }
+  function renderPreview(list, resultText){
+    var box = $("previewRows"), tip = $("previewTip");
+    if(!box || !tip) return;
+    if(!resultText){
+      box.innerHTML = '<div class="preview-empty">输入内容后，这里会按 '+state.cap+'px 模拟游戏内真实折行效果</div>';
+      tip.innerHTML = "";
+      return;
+    }
+    var rows = chunkTokens(tokenize(resultText), state.cap);
+    var mismatches = 0;
+    var html = rows.map(function(r, idx){
+      var raw = r.tokens.map(function(t){ return t.text; }).join("");
+      var vis = r.tokens.map(function(t){
+        if(t.type==="fmt") return "";
+        if(t.type==="emoji") return state.emojiFace;
+        return t.text;
+      }).join("");
+      var expected = list[idx] ? stripFmt(list[idx].text) : null;
+      var ok = (expected !== null && stripFmt(raw) === expected);
+      if(!ok) mismatches++;
+      var pct = Math.min(100, Math.round((r.width / state.cap) * 100));
+      return '<div class="pv-row'+(ok ? '' : ' pv-bad')+'">'+
+        '<span class="pv-idx">'+(idx+1)+'</span>'+
+        '<span class="pv-text mono">'+esc(vis)+'</span>'+
+        '<span class="pv-meta"><span class="pv-bar"><span style="width:'+pct+'%"></span></span>'+
+        '<span class="pv-w">'+fmtW(r.width)+'/'+state.cap+'px</span></span>'+
+      '</div>';
+    }).join("");
+    box.innerHTML = html;
+    if(rows.length === list.length && mismatches === 0){
+      tip.innerHTML = '<span style="color:var(--ok)">✓ 折行验证通过：'+list.length+' 条 = 游戏内 '+rows.length+' 行，逐行对应不串行</span>';
+    }else{
+      tip.innerHTML = '<span style="color:var(--err)">⚠ 折行不一致：输入 '+list.length+' 条，按 '+state.cap+'px 实际折成 '+rows.length+' 行（标红行发生了串行或溢出）</span>';
+    }
+  }
+
+  function alignGroups(gs, force){
+    defaultSym = detectDefaultSym(gs);
+    var out = gs.map(function(g, idx){
+      var nextRaw = idx < gs.length - 1 ? gs[idx + 1] : null;
+      return alignLine(g, !!force, nextRaw);
+    });
+    // 最后一条后面没内容了，不必补满——补了只是一串多余符号
+    if(out.length){
+      var li = out.length - 1;
+      if(out[li].status !== "over"){
+        out[li] = Object.assign({}, out[li], {
+          text: out[li].core, status: "end", width: lineWidth(out[li].core), underSafe: false
+        });
+      }
+    }
+    return out;
+  }
+
+  function rowBadgeAndMeta(it){
+    var added = Math.max(0, it.width - it.orig);
+    var badge;
+    if(it.status==="over"){
+      badge = '<span class="badge b-over">多 '+fmtW(it.width-state.cap)+'px</span>';
+    }else if(it.status==="trimmed"){
+      badge = '<span class="badge b-fill">删了多余填充</span>';
+    }else if(it.status==="safe"){
+      badge = '<span class="badge b-ok">已对齐</span>';
+    }else if(it.status==="end"){
+      badge = '<span class="badge b-ok">末条·不用补</span>';
+    }else if(state.cap - it.orig > THIN){
+      badge = '<span class="badge b-thin">偏短 · 补 '+fmtW(added || (state.cap-it.orig))+'px</span>';
+    }else{
+      badge = '<span class="badge b-fill">补 '+fmtW(added || (state.cap-it.orig))+'px</span>';
+    }
+    var tail="";
+    if(it.status==="over"){
+      tail = '<div class="sub" style="color:var(--err);margin-top:3px">'+fmtW(it.width)+'px &gt; '+state.cap+'px，点右侧「拆」可自动拆成两行</div>';
+    }else if(it.status==="trimmed"){
+      tail = '<div class="sub" style="margin-top:3px;color:var(--blue)">自动删掉了多余的 = / - / 空格 / 表情</div>';
+    }else if(it.underSafe){
+      tail = '<div class="sub" style="margin-top:3px;color:var(--err)">补完仍只有 '+fmtW(it.width)+'px，可能被下一条吸过去（试试换窄一点的填充符）</div>';
+    }
+    var wSub = (it.status==="padded" || it.status==="trimmed") && Math.abs(it.width - it.orig) > 0.05
+      ? fmtW(it.orig)+' → '+fmtW(it.width)+'/'+state.cap+'px'
+      : fmtW(it.orig)+'/'+state.cap+'px';
+    return { badge:badge, tail:tail, wSub:wSub };
+  }
+
+  function updateSummaryAndPreview(lines, gs){
+    var overCount=0, underCount=0;
+    items.forEach(function(it){
+      if(it.status==="over") overCount++;
+      if(it.underSafe) underCount++;
+    });
+    var splitNote = lastSmartSplits
+      ? '<div style="color:var(--blue);margin-top:4px">✨ 已将 '+lastSmartSplits+' 条超宽短句按语义自动拆成两行（一个字都没删），下方可直接改字或调顺序。</div>'
+      : '';
+    var hardTip = lastHardCuts
+      ? '<div style="color:var(--gold);margin-top:4px">⚠ 有 '+lastHardCuts+' 处落在两个汉字之间，请确认没把词劈开；直接改下方对应行即可。</div>'
+      : '';
+    $("tableTip").innerHTML = (!lines.length ? ''
+      : overCount
+        ? '<span style="color:var(--err)">有 '+overCount+' 条超过一行：点该行右侧「拆」自动分两行，或直接精简几个字。</span>'
+        : underCount
+          ? '<span style="color:var(--err)">有 '+underCount+' 条补完后仍可能被下一条吸过去，请检查填充符或手动微调。</span>'
+          : '<span style="color:var(--ok)">'+items.length+' 条全部对齐 ✓（可直接复制成品，或在下方直接改字、调顺序）</span>'
+      ) + splitNote + hardTip;
+
+    var resultText = items.map(function(it){ return it.text; }).join("");
+    $("resultText").value = resultText;
+    renderPreview(items, resultText);
+  }
+
   function compute(){
     var raw = $("input").value.replace(/\r/g,"");
     var lines = raw.split("\n").filter(function(l){ return l.trim()!==""; });
 
-    items = currentGroups().map(alignLine);
-    // 最后一条后面没内容了，不必补满——补了只是一串多余符号
-    if(items.length){
-      var li = items.length-1;
-      if(items[li].status !== "over"){
-        items[li] = Object.assign({}, items[li], { text:items[li].core, status:"end", width:lineWidth(items[li].core) });
-      }
-    }
+    var gs = currentGroups();
+    items = alignGroups(gs, false);
 
-    var h="", overCount=0;
+    var h="";
     items.forEach(function(it,i){
-      if(it.status==="over") overCount++;
-      var badge;
-      if(it.status==="over"){
-        badge = '<span class="badge b-over">多 '+fmtW(it.width-state.cap)+'px</span>';
-      }else if(it.status==="trimmed"){
-        badge = '<span class="badge b-fill">删了多余填充</span>';
-      }else if(it.status==="safe"){
-        badge = '<span class="badge b-ok">已占满</span>';
-      }else if(it.status==="end"){
-        badge = '<span class="badge b-ok">末条·不用补</span>';
-      }else if(state.cap - it.orig > THIN){
-        badge = '<span class="badge b-thin">太空 · 补 '+fmtW(state.cap-it.orig)+'px</span>';
-      }else{
-        badge = '<span class="badge b-fill">补 '+fmtW(state.cap-it.orig)+'px</span>';
-      }
-      var tail="";
-      if(it.status==="over"){
-        tail = '<div class="sub" style="color:var(--err);margin-top:3px">'+fmtW(it.width)+'px &gt; '+state.cap+'px，会被拆成两行 · 见上方清单</div>';
-      }else if(it.status==="trimmed"){
-        tail = '<div class="sub" style="margin-top:3px;color:var(--blue)">自动删掉了多余的 = / - / 空格 / 表情</div>';
-      }else if(state.cap - it.orig > THIN && it.status!=="end"){
-        tail = '<div class="sub" style="margin-top:3px;color:#b45309">这段只有 '+fmtW(it.orig)+'px，得补 '+fmtW(state.cap-it.orig)+'px 符号才能占满一行</div>';
-      }
-      h += '<tr><td class="idx">'+(i+1)+'</td>'+
-           '<td><span class="mono">'+esc(it.src)+'</span></td>'+
-           '<td>'+badge+'<div class="sub">'+fmtW(it.orig)+'/'+state.cap+'px</div></td>'+
-           '<td><span class="mono">'+esc(it.text)+'</span>'+tail+'</td></tr>';
+      var m = rowBadgeAndMeta(it);
+      var canSplit = it.orig > state.cap + 0.01;
+      var actions = '<div class="row-acts">'+
+        (canSplit ? '<button class="mini" data-rsplit="'+i+'" title="智能拆成两行">拆</button>' : '')+
+        (i > 0 ? '<button class="mini ghost" data-rup="'+i+'" title="上移一行">↑</button>' : '')+
+        (i < items.length - 1 ? '<button class="mini ghost" data-rdown="'+i+'" title="下移一行">↓</button>' : '')+
+        (i > 0 ? '<button class="mini ghost" data-rjoin="'+i+'" title="并到上一条">并</button>' : '')+
+        '<button class="mini ghost danger" data-rdel="'+i+'" title="删除这一条">×</button>'+
+      '</div>';
+      h += '<tr data-row="'+i+'"><td class="idx">'+(i+1)+'</td>'+
+           '<td><input class="row-in mono" data-redit="'+i+'" value="'+escAttr(it.src)+'" /></td>'+
+           '<td data-rmeta="'+i+'">'+m.badge+'<div class="sub">'+m.wSub+'</div></td>'+
+           '<td data-rtxt="'+i+'"><span class="mono">'+esc(it.text)+'</span>'+m.tail+'</td>'+
+           '<td class="acts-col">'+actions+'</td></tr>';
     });
 
-    $("entries").innerHTML = h || '<tr><td colspan="4" style="color:var(--sub)">先输入几条信息 ↑</td></tr>';
-    var hardTip = lastHardCuts
-      ? '<div style="color:var(--gold);margin-top:5px">⚠ 有 '+lastHardCuts+' 处是按宽度硬切的（把一个词劈成了两半），因为这一段里没有空格/换行分隔。用<b>空格</b>把每条隔开，就不会切在词中间。</div>'
-      : '';
-    $("tableTip").innerHTML = (!lines.length ? ''
-      : overCount
-        ? '<span style="color:var(--err)">有 '+overCount+' 条本身超过一行，靠填充救不了：减字、或把它拆成两条。</span>'
-        : '<span style="color:var(--ok)">'+items.length+' 条全部占满 ✓（每条 '+fmtW(state.cap-SAFE())+'~'+state.cap+'px，下一段第一个字符塞不进来，必然换行）</span>'
-      ) + hardTip;
+    $("entries").innerHTML = h || '<tr><td colspan="5" style="color:var(--sub)">先在上方粘贴或输入喊话内容 ↑</td></tr>';
+    bindRowEditors(gs);
 
     // ---- 待微调清单 ----
     var over = items.filter(function(it){ return it.status==="over"; });
@@ -493,7 +735,7 @@
     if(!lines.length){
       $("todo").innerHTML = "";
     }else if(!over.length && !thin.length){
-      $("todo").innerHTML = '<div class="todo-ok">✓ 不用改，'+items.length+' 条都能各自占满一整行</div>';
+      $("todo").innerHTML = '<div class="todo-ok">✓ '+items.length+' 条全部对齐，可直接复制粘贴进游戏</div>';
     }else{
       var th = "";
       if(lastDropped){
@@ -501,7 +743,7 @@
           ' 个单独占位的表情/符号（它塞不进任何一条里，留着只会白占一整行、被补成一排符号）。</div>';
       }
       if(thin.length){
-        th += '<div class="todo-hd" style="color:#b45309">⚠ 下面 '+thin.length+' 条"太空了"——补出来那一大串符号就是它造成的：</div>';
+        th += '<div class="todo-hd" style="color:#b45309">💡 下面 '+thin.length+' 条比较短（补的符号会多一点，可移到最后一行省符号，或并到上一条）：</div>';
         thin.forEach(function(it){
           var idx = items.indexOf(it);
           th += '<div class="todo-item" style="background:#fffaf0;border-color:#f0dcae">'+
@@ -509,35 +751,30 @@
               '<span class="todo-idx">第'+(idx+1)+'条</span>'+
               '<span class="mono">'+esc(it.src)+'</span>'+
               '<span class="todo-bad" style="background:#fff3d6;color:#b45309">只有 '+fmtW(it.orig)+'px</span>'+
-              '<span class="todo-note">要补 '+fmtW(state.cap-it.orig)+'px 才够一行，也就是十来个符号</span>'+
-            '</div>'+
-            '<div class="todo-note" style="margin-top:5px">多半是这句被空格切碎了（比如「140灵饰」和「380W」被分成两条）。'+
-              '把这几个字连起来写成一条，或者直接删掉。</div>'+
-            '<div class="todo-edit">'+
-              '<button class="mini" data-join="'+idx+'">并到上一条</button>'+
+              '<button class="mini" data-toend="'+idx+'">移到末行(省符号)</button>'+
+              (idx > 0 ? '<button class="mini ghost" data-join="'+idx+'">并到上一条</button>' : '')+
             '</div>'+
           '</div>';
         });
       }
       if(over.length){
-        th += '<div class="todo-hd">⚠ 下面 '+over.length+' 条比一行还宽，游戏一定会把它们劈开。自己写改法，或点「自动凑满」：</div>';
+        th += '<div class="todo-hd">⚠ 下面 '+over.length+' 条超过一行宽度，可一键「智能拆成2行」（不删字）或自行改短：</div>';
         over.forEach(function(it){
-          var idx = items.indexOf(it), sug = shrinkToFit(it.src);
+          var idx = items.indexOf(it), parts = smartSplitOverline(it.src);
           th += '<div class="todo-item">'+
             '<div class="todo-row">'+
               '<span class="todo-idx">第'+(idx+1)+'条</span>'+
               '<span class="mono">'+esc(it.src)+'</span>'+
               '<span class="todo-bad">多 '+fmtW(it.width-state.cap)+'px</span>'+
-              '<span class="todo-note">会甩到下一行：「'+esc(spillText(it))+'」</span>'+
+              '<button class="mini" data-split="'+idx+'">✂ 智能拆成'+parts.length+'行</button>'+
             '</div>'+
+            '<div class="todo-note" style="margin-top:4px">智能拆分预览：'+esc(parts.join("  /  "))+'</div>'+
             '<div class="todo-edit">'+
-              '<span class="lbl">改成</span>'+
+              '<span class="lbl">或改短成1行</span>'+
               '<input class="fixin mono" data-idx="'+idx+'" value="'+escAttr(it.src)+'" />'+
               '<span class="wtag" data-w="'+idx+'"></span>'+
-              '<button class="mini ghost" data-auto="'+idx+'">自动凑满</button>'+
               '<button class="mini" data-use="'+idx+'">采用</button>'+
             '</div>'+
-            '<div class="todo-note" style="margin-top:5px">参考：'+esc(sug)+'</div>'+
           '</div>';
         });
         th += '<button class="btn blue" id="fixAllBtn">全部采用</button>';
@@ -546,7 +783,86 @@
       bindTodo();
     }
 
-    $("resultText").value = items.map(function(it){ return it.text; }).join("");
+    updateSummaryAndPreview(lines, gs);
+  }
+
+  function writeGroups(gs){
+    $("input").value = gs.filter(function(s){ return String(s).trim() !== ""; }).join("\n");
+    compute();
+  }
+
+  function bindRowEditors(gs){
+    var tbody = $("entries"); if(!tbody || !tbody.querySelectorAll) return;
+    Array.prototype.forEach.call(tbody.querySelectorAll("input[data-redit]"), function(inp){
+      var idx = parseInt(inp.getAttribute("data-redit"), 10);
+      inp.addEventListener("input", function(){
+        var nextGs = gs.slice();
+        nextGs[idx] = inp.value;
+        // 同步回顶部输入框并实时按空格/换行重新分组预览，不重绘表格免得打断输入光标
+        var joinedRaw = nextGs.join("\n");
+        $("input").value = joinedRaw;
+        var parsed = splitInputText(joinedRaw);
+        items = alignGroups(parsed, false);
+        if(parsed.length === nextGs.length){
+          items.forEach(function(it, j){
+            var m = rowBadgeAndMeta(it);
+            var mc = tbody.querySelector('[data-rmeta="'+j+'"]');
+            var tc = tbody.querySelector('[data-rtxt="'+j+'"]');
+            if(mc) mc.innerHTML = m.badge + '<div class="sub">' + m.wSub + '</div>';
+            if(tc) tc.innerHTML = '<span class="mono">' + esc(it.text) + '</span>' + m.tail;
+          });
+        }
+        gs = nextGs;
+        updateSummaryAndPreview(joinedRaw.split("\n").filter(function(l){ return l.trim()!==""; }), parsed);
+      });
+      inp.addEventListener("keydown", function(e){
+        if(e.key === "Enter"){ e.preventDefault(); compute(); }
+      });
+      inp.addEventListener("blur", function(){
+        if(/[\s\u200B\uFEFF]/.test(inp.value) || (lineWidth(inp.value) > state.cap + 0.01 && state.autoSplit)) compute();
+      });
+    });
+    Array.prototype.forEach.call(tbody.querySelectorAll("[data-rsplit]"), function(b){
+      b.addEventListener("click", function(){ splitRowAt(parseInt(b.getAttribute("data-rsplit"), 10)); });
+    });
+    Array.prototype.forEach.call(tbody.querySelectorAll("[data-rup]"), function(b){
+      b.addEventListener("click", function(){ moveRow(parseInt(b.getAttribute("data-rup"), 10), -1); });
+    });
+    Array.prototype.forEach.call(tbody.querySelectorAll("[data-rdown]"), function(b){
+      b.addEventListener("click", function(){ moveRow(parseInt(b.getAttribute("data-rdown"), 10), 1); });
+    });
+    Array.prototype.forEach.call(tbody.querySelectorAll("[data-rjoin]"), function(b){
+      b.addEventListener("click", function(){ joinToPrev(parseInt(b.getAttribute("data-rjoin"), 10)); });
+    });
+    Array.prototype.forEach.call(tbody.querySelectorAll("[data-rdel]"), function(b){
+      b.addEventListener("click", function(){
+        var idx = parseInt(b.getAttribute("data-rdel"), 10);
+        var cur = currentGroups();
+        cur.splice(idx, 1);
+        writeGroups(cur);
+      });
+    });
+  }
+
+  function splitRowAt(idx){
+    var cur = currentGroups();
+    if(idx < 0 || idx >= cur.length) return;
+    var parts = smartSplitOverline(cur[idx]);
+    Array.prototype.splice.apply(cur, [idx, 1].concat(parts));
+    writeGroups(cur);
+  }
+  function moveRow(idx, delta){
+    var cur = currentGroups(), to = idx + delta;
+    if(idx < 0 || to < 0 || idx >= cur.length || to >= cur.length) return;
+    var tmp = cur[idx]; cur[idx] = cur[to]; cur[to] = tmp;
+    writeGroups(cur);
+  }
+  function moveRowToEnd(idx){
+    var cur = currentGroups();
+    if(idx < 0 || idx >= cur.length - 1) return;
+    var item = cur.splice(idx, 1)[0];
+    cur.push(item);
+    writeGroups(cur);
   }
 
   function oneMap(idx, val){ var m={}; m[idx]=val; return m; }
@@ -568,12 +884,14 @@
       inp.addEventListener("input", function(){ updateWTag(idx, inp.value); });
       inp.addEventListener("keydown", function(e){ if(e.key==="Enter"){ applyFixes(oneMap(idx, inp.value)); } });
     });
-    Array.prototype.forEach.call(box.querySelectorAll("[data-auto]"), function(b){
+    Array.prototype.forEach.call(box.querySelectorAll("[data-split]"), function(b){
       b.addEventListener("click", function(){
-        var idx=parseInt(b.getAttribute("data-auto"),10);
-        var inp=box.querySelector('input[data-idx="'+idx+'"]'); if(!inp) return;
-        inp.value = shrinkToFit(inp.value);
-        updateWTag(idx, inp.value);
+        splitRowAt(parseInt(b.getAttribute("data-split"), 10));
+      });
+    });
+    Array.prototype.forEach.call(box.querySelectorAll("[data-toend]"), function(b){
+      b.addEventListener("click", function(){
+        moveRowToEnd(parseInt(b.getAttribute("data-toend"), 10));
       });
     });
     Array.prototype.forEach.call(box.querySelectorAll("[data-use]"), function(b){
@@ -620,7 +938,27 @@
     compute();
   }
 
+  if(typeof globalThis !== "undefined"){
+    globalThis.__chatAligner = {
+      W: W,
+      state: state,
+      tokenize: tokenize,
+      lineWidth: lineWidth,
+      firstVisibleWidth: firstVisibleWidth,
+      isSafe: isSafe,
+      isSafeFor: isSafeFor,
+      autoSplit: autoSplit,
+      smartSplitOverline: smartSplitOverline,
+      splitInputText: splitInputText,
+      alignLine: alignLine,
+      alignGroups: alignGroups,
+      chunkTokens: chunkTokens,
+      splitGroups: splitGroups
+    };
+  }
+
   /* ================= 绑定 ================= */
+  if(typeof document === "undefined") return;
   function bindStep(btn,inp,delta,key,apply){
     $(btn).addEventListener("click",function(){
       var el=$(inp), v=(parseFloat(el.value)||0)+delta;
@@ -671,6 +1009,7 @@
         : '<span style="color:var(--sub)">回车换下一条；同一条里想连着写就直接连。用 <b>空格</b> 隔开的每一段会各算一条。</span>');
     compute();
   });
+  state.autoSplit = $("autoSplit").checked;
   $("autoSplit").addEventListener("change",function(){
     state.autoSplit = this.checked; compute();
   });
@@ -684,10 +1023,11 @@
   $("clearBtn").addEventListener("click",function(){ $("input").value=""; compute(); });
 
   $("alignBtn").addEventListener("click",function(){
-    // 仍然超宽的那条保持原样：不替用户删他写的符号，只把能自动搞定的写好
-    $("input").value = currentGroups().map(function(g){
-      var r = alignLine(g, true);
-      return r.status==="over" ? g : r.text;
+    // 仍然超宽的那条保持原样：不替用户删他写的符号，只把能自动搞定的写好；末条也不多余补符号
+    var gs = currentGroups();
+    var aligned = alignGroups(gs, true);
+    $("input").value = aligned.map(function(r, idx){
+      return r.status === "over" ? gs[idx] : r.text;
     }).join("\n");
     compute();
   });
@@ -736,21 +1076,41 @@
     });
   });
 
-  $("copyBtn").addEventListener("click",function(){
-    var text=$("resultText").value, tip=$("copyTip");
+  function copyResult(tipEl){
+    var text=$("resultText").value, tip=tipEl || $("copyTip");
     if(!text){
-      tip.textContent="成品还是空的，先输入几条信息"; tip.style.color="var(--err)";
-      setTimeout(function(){ tip.textContent="没换行符，游戏会自己折行"; tip.style.color=""; },2000);
+      if(tip){ tip.textContent="成品还是空的，先输入几条信息"; tip.style.color="var(--err)";
+        setTimeout(function(){ tip.textContent="没换行符，游戏会自己折行"; tip.style.color=""; },2000); }
       return;
     }
     function done(){
-      tip.textContent="✅ 已复制，粘到游戏对话框"; tip.style.color="var(--ok)";
-      setTimeout(function(){ tip.textContent="没换行符，游戏会自己折行"; tip.style.color=""; },2500);
+      if(tip){ tip.textContent="✅ 已复制，直接粘到游戏对话框"; tip.style.color="var(--ok)";
+        setTimeout(function(){ tip.textContent="没换行符，游戏会自己折行"; tip.style.color=""; },2500); }
     }
     function fb(){ var ta=$("resultText"); ta.select(); try{ document.execCommand("copy"); done(); }catch(e){} }
     if(navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(text).then(done, fb);
     else fb();
-  });
+  }
+  $("copyBtn").addEventListener("click",function(){ copyResult($("copyTip")); });
+  if($("quickCopyBtn")){
+    $("quickCopyBtn").addEventListener("click",function(){ copyResult($("copyTip")); });
+  }
+  if($("addRowBtn")){
+    $("addRowBtn").addEventListener("click",function(){
+      var addInp = $("addRowInput");
+      var v = addInp ? addInp.value.trim() : "";
+      if(!v) return;
+      var cur = currentGroups();
+      cur.push(v);
+      if(addInp) addInp.value = "";
+      writeGroups(cur);
+    });
+  }
+  if($("addRowInput")){
+    $("addRowInput").addEventListener("keydown",function(e){
+      if(e.key==="Enter"){ e.preventDefault(); $("addRowBtn").click(); }
+    });
+  }
 
   compute();
 })();
