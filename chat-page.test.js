@@ -293,9 +293,23 @@ for sample in cases:
 print(json.dumps(out, ensure_ascii=False))
 `;
 
-  const stdout = execFileSync("python", ["-X", "utf8", "-c", pyScript, pyDir, JSON.stringify(cases)], {
-    encoding: "utf8",
-  });
+  const pyCandidates = process.platform === "win32"
+    ? ["python", "python3"]
+    : ["python3", "python"];
+  let stdout;
+  for (const bin of pyCandidates) {
+    try {
+      stdout = execFileSync(bin, ["-X", "utf8", "-c", pyScript, pyDir, JSON.stringify(cases)], {
+        encoding: "utf8",
+      });
+      break;
+    } catch (error) {
+      if (error && error.code === "ENOENT" && bin !== pyCandidates[pyCandidates.length - 1]) {
+        continue;
+      }
+      throw error;
+    }
+  }
   const pyResults = JSON.parse(stdout);
   assert.deepEqual(pyResults, jsResults);
 });

@@ -5,6 +5,7 @@ import { readFile } from "node:fs/promises";
 
 const STORAGE_KEY = "xyq-pet-arbitrage";
 const CORRUPTED_KEY = "xyq-pet-arbitrage:corrupted-backup";
+const LAST_BACKUP_KEY = "xyq-pet-arbitrage:last-backup";
 
 const SCRIPT_FILES = [
   "calculator.js",
@@ -644,4 +645,41 @@ test("启动确认重置时备份成功但写回默认数据失败，退回只�
   assert.equal(h.store.get(STORAGE_KEY), rawBroken);
   assert.ok(h.doc.getElementById("storage-status-banner"));
   assert.ok(h.alerts.some((msg) => msg.includes("写入默认数据失败")));
+});
+
+test("正常状态点击恢复默认会先在 last-backup 保存上一份快照", () => {
+  const initial = JSON.stringify({
+    schemaVersion: 1,
+    serverName: "喜大普奔",
+    opportunities: [{ id: 1, name: "持国巡守", salePrice: 142, extraCostRmb: 0, recipe: [] }],
+  });
+  const h = createHarness({
+    elements: MARKET_ELEMENTS,
+    initialStorage: { [STORAGE_KEY]: initial },
+    confirmResponses: [true],
+  });
+  const beforeReset = h.store.get(STORAGE_KEY);
+  h.doc.getElementById("reset-data").click();
+  assert.equal(h.store.get(LAST_BACKUP_KEY), beforeReset);
+  assert.equal(JSON.parse(h.store.get(STORAGE_KEY)).serverName, "");
+});
+
+test("正常恢复默认时 last-backup 写入失败会二次确认，取消则保留原数据", () => {
+  const initial = JSON.stringify({
+    schemaVersion: 1,
+    serverName: "喜大普奔",
+    opportunities: [{ id: 1, name: "持国巡守", salePrice: 142, extraCostRmb: 0, recipe: [] }],
+  });
+  const h = createHarness({
+    elements: MARKET_ELEMENTS,
+    initialStorage: { [STORAGE_KEY]: initial },
+    failSetItemKeys: [LAST_BACKUP_KEY],
+    confirmResponses: [true, false, true, true],
+  });
+  const beforeReset = h.store.get(STORAGE_KEY);
+  h.doc.getElementById("reset-data").click();
+  assert.equal(h.store.get(STORAGE_KEY), beforeReset);
+
+  h.doc.getElementById("reset-data").click();
+  assert.equal(JSON.parse(h.store.get(STORAGE_KEY)).serverName, "");
 });

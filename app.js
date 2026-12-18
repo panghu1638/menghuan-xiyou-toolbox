@@ -1,6 +1,7 @@
 (function () {
   var storageKey = "xyq-pet-arbitrage";
   var corruptedBackupKey = storageKey + ":corrupted-backup";
+  var lastBackupKey = storageKey + ":last-backup";
   var storageLocked = false;
   var storageBannerInfo = null;
   var opportunitySeq = 1;
@@ -83,18 +84,22 @@
     URL.revokeObjectURL(link.href);
   }
 
-  function backupCorruptedRaw(rawContent) {
+  function backupRawStorage(targetKey, rawContent) {
     try {
       var raw = typeof rawContent === "string"
         ? rawContent
         : localStorage.getItem(storageKey);
       if (raw === null || raw === undefined) return true;
-      localStorage.setItem(corruptedBackupKey, raw);
+      localStorage.setItem(targetKey, raw);
       return true;
     } catch (error) {
       console.error("备份原始本地数据失败", error);
       return false;
     }
+  }
+
+  function backupCorruptedRaw(rawContent) {
+    return backupRawStorage(corruptedBackupKey, rawContent);
   }
 
   var loadResult = loadState();
@@ -3497,13 +3502,23 @@
   bindClick("import-data", openImportDialog);
 
   bindClick("reset-data", function () {
-    resetToDefaultState("恢复默认会清空当前填写的行情，继续吗？", false);
+    resetToDefaultState(
+      "恢复默认会清空当前填写的行情（会先在 " + lastBackupKey + " 保留一份快照），继续吗？",
+      false,
+    );
   });
 
   function resetToDefaultState(confirmMessage, requireCorruptedBackup) {
     if (!confirm(confirmMessage)) return;
-    if ((storageLocked || requireCorruptedBackup) && !backupCorruptedRaw()) {
-      alert("无法先把原始数据写入 " + corruptedBackupKey + "，已取消恢复默认。请先导出原始数据。");
+    if (storageLocked || requireCorruptedBackup) {
+      if (!backupCorruptedRaw()) {
+        alert("无法先把原始数据写入 " + corruptedBackupKey + "，已取消恢复默认。请先导出原始数据。");
+        return;
+      }
+    } else if (
+      !backupRawStorage(lastBackupKey) &&
+      !confirm("无法先把当前数据备份到 " + lastBackupKey + "，仍要继续恢复默认吗？")
+    ) {
       return;
     }
     var nextState = structuredClone(defaultState);
