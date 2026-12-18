@@ -127,7 +127,7 @@
     },
   );
   const optionalBoolean = function (value) {
-    return value === undefined || typeof value === "boolean";
+    return value === undefined || value === null || typeof value === "boolean";
   };
   const deliveryRecordValidator = recordValidator({
     character: optionalText,
@@ -225,8 +225,56 @@
     return normalized;
   }
 
+  const defaultServerPort = "8010";
+
+  function readStoredBackup(raw) {
+    if (raw === null || raw === undefined) {
+      return { status: "empty", data: null, error: null };
+    }
+    try {
+      const parsed = JSON.parse(raw);
+      return { status: "ok", data: validateBackup(parsed), error: null };
+    } catch (error) {
+      return { status: "corrupted", data: null, error };
+    }
+  }
+
+  function describeOriginStorageNotice(locationLike) {
+    if (!locationLike || typeof locationLike !== "object") return "";
+    const protocol = String(locationLike.protocol || "");
+    if (protocol === "file:") {
+      return "当前通过本地文件（file://）直接打开，浏览器与 http://localhost:" +
+        defaultServerPort +
+        "/ 的本地数据互不共享。如果找不到旧数据，请用 npm start 后访问 http://localhost:" +
+        defaultServerPort +
+        "/，或点击右侧导入备份。";
+    }
+    if (protocol !== "http:" && protocol !== "https:") return "";
+    const hostname = String(locationLike.hostname || "");
+    const port = String(locationLike.port || "");
+    const isLoopback = hostname === "localhost" || hostname === "127.0.0.1" ||
+      hostname === "[::1]";
+    if (!isLoopback) return "";
+    if (hostname !== "localhost" && port === defaultServerPort) {
+      return "当前地址是 " + hostname + ":" + port +
+        "，浏览器会把它与 localhost:" + defaultServerPort +
+        " 当作两个独立站点，本地数据不互通。如果之前在 localhost:" +
+        defaultServerPort + " 填写过数据，请切换过去查看。";
+    }
+    if (port !== defaultServerPort) {
+      const label = locationLike.host || (port ? hostname + ":" + port : hostname);
+      return "当前地址（" + label + "）暂无已保存数据，与默认地址 http://localhost:" +
+        defaultServerPort +
+        "/ 的本地数据互不共享。如果之前在其他端口、地址或浏览器填写过，请切回原地址查看，或点击右侧导入备份。";
+    }
+    return "";
+  }
+
   globalThis.XYQDataBackup = {
     schemaVersion,
+    defaultServerPort,
     validateBackup,
+    readStoredBackup,
+    describeOriginStorageNotice,
   };
 })();

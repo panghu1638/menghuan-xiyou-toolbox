@@ -1582,6 +1582,51 @@ footer {
   line-height: 1.75;
 }
 
+.storage-status-banner {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 1rem;
+  margin-bottom: 1.25rem;
+  padding: 0.9rem 1.2rem;
+  border: 1px solid rgba(194, 149, 61, 0.38);
+  border-radius: 1rem;
+  background: linear-gradient(135deg, #fffdf5, #fff7e1);
+  color: var(--text);
+  box-shadow: var(--shadow-soft);
+}
+
+.storage-status-banner-error {
+  border-color: rgba(201, 116, 126, 0.48);
+  background: linear-gradient(135deg, #fff9f9, #ffeff1);
+}
+
+.storage-status-banner p {
+  margin: 0;
+  font-size: 0.9rem;
+  line-height: 1.6;
+}
+
+.storage-status-actions {
+  display: flex;
+  flex: 0 0 auto;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+}
+
+.storage-status-actions button {
+  min-height: 2.25rem;
+  padding: 0.38rem 0.85rem;
+  font-size: 0.86rem;
+}
+
+.storage-inline-action {
+  min-height: 1.95rem;
+  margin-left: 0.35rem;
+  padding: 0.2rem 0.65rem;
+  font-size: 0.84rem;
+}
+
 footer p {
   max-width: 66rem;
   margin: 0;
@@ -1673,7 +1718,8 @@ footer p {
     grid-template-columns: 1fr;
   }
 
-  .summary {
+  .summary,
+  .storage-status-banner {
     align-items: flex-start;
     flex-direction: column;
   }

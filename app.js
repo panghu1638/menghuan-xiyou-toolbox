@@ -1,5 +1,8 @@
 (function () {
   var storageKey = "xyq-pet-arbitrage";
+  var corruptedBackupKey = storageKey + ":corrupted-backup";
+  var storageLocked = false;
+  var storageBannerInfo = null;
   var opportunitySeq = 1;
   var removedStallItems = [
     "C66",
@@ -71,20 +74,79 @@
     ),
   };
 
-  var state = loadState();
-  if (state === null) {
-    var resetCorruptedData = window.confirm(
-      "本地数据加载失败，原始数据仍保留在浏览器中（可在控制台查看错误）。\n\n" +
-      "点「确定」将清空并恢复默认数据；点「取消」则保留原始数据，不做任何修改。",
-    );
-    if (!resetCorruptedData) {
-      throw new Error("本地数据加载失败，已按用户选择保留原始数据。");
+  function downloadTextFile(content, filename, mimeType) {
+    var blob = new Blob([content], { type: mimeType || "application/json" });
+    var link = document.createElement("a");
+    link.href = URL.createObjectURL(blob);
+    link.download = filename;
+    link.click();
+    URL.revokeObjectURL(link.href);
+  }
+
+  function backupCorruptedRaw(rawContent) {
+    try {
+      var raw = typeof rawContent === "string"
+        ? rawContent
+        : localStorage.getItem(storageKey);
+      if (raw === null || raw === undefined) return true;
+      localStorage.setItem(corruptedBackupKey, raw);
+      return true;
+    } catch (error) {
+      console.error("备份原始本地数据失败", error);
+      return false;
     }
+  }
+
+  var loadResult = loadState();
+  var state;
+  if (loadResult.status === "empty") {
     state = structuredClone(defaultState);
     opportunitySeq = state.opportunities.length + 1;
+    state.floorRecords = XYQFloorMarket.migrateFloorRecordSaleTimes(state.floorRecords);
+    var originNotice = XYQDataBackup.describeOriginStorageNotice(window.location);
+    if (originNotice) {
+      storageBannerInfo = { kind: "info", message: originNotice };
+    }
+  } else if (loadResult.status === "corrupted") {
+    var reason = (loadResult.error && loadResult.error.message) || "未知错误";
+    var resetCorruptedData = window.confirm(
+      "本地数据加载失败（" + reason + "），原始数据仍保留在浏览器中（可在控制台查看错误）。\n\n" +
+      "点「确定」会先把原始数据备份到 " + corruptedBackupKey + "，再清空并恢复默认数据；\n" +
+      "点「取消」则保留原始数据并进入只读保护模式，可在页面顶部导出原始数据或导入备份。",
+    );
+    state = structuredClone(defaultState);
+    opportunitySeq = state.opportunities.length + 1;
+    state.floorRecords = XYQFloorMarket.migrateFloorRecordSaleTimes(state.floorRecords);
+    if (resetCorruptedData) {
+      if (backupCorruptedRaw(loadResult.raw)) {
+        try {
+          saveState();
+        } catch (writeError) {
+          console.error("写入默认本地数据失败", writeError);
+          alert(
+            "已备份原始数据，但写入默认数据失败（" + writeError.message +
+            "）。已进入只读保护模式，原始数据仍保留。",
+          );
+          storageLocked = true;
+          storageBannerInfo = { kind: "error", reason: reason, raw: loadResult.raw };
+        }
+      } else {
+        alert(
+          "无法先把原始数据写入 " + corruptedBackupKey +
+          "，已保留原始数据并进入只读保护模式，请先在页面顶部导出原始数据。",
+        );
+        storageLocked = true;
+        storageBannerInfo = { kind: "error", reason: reason, raw: loadResult.raw };
+      }
+    } else {
+      storageLocked = true;
+      storageBannerInfo = { kind: "error", reason: reason, raw: loadResult.raw };
+    }
+  } else {
+    state = loadResult.state;
+    state.floorRecords = XYQFloorMarket.migrateFloorRecordSaleTimes(state.floorRecords);
+    saveState();
   }
-  state.floorRecords = XYQFloorMarket.migrateFloorRecordSaleTimes(state.floorRecords);
-  saveState();
   var opportunityList = document.getElementById("opportunities");
   var opportunitySummarySection = document.getElementById("opportunity-summary-section");
   var opportunitySummaryList = document.getElementById("opportunity-summary-list");
@@ -93,14 +155,36 @@
   var materialPriceFields = document.getElementById("material-price-fields");
 
   function loadState() {
+    var raw;
     try {
-      var saved = XYQDataBackup.validateBackup(
-        JSON.parse(localStorage.getItem(storageKey)),
-      );
+      raw = localStorage.getItem(storageKey);
+    } catch (error) {
+      console.error("本地数据加载失败", error);
+      return { status: "corrupted", raw: null, error: error };
+    }
+    var parsed = XYQDataBackup.readStoredBackup(raw);
+    if (parsed.status === "empty") {
+      return { status: "empty" };
+    }
+    if (parsed.status === "corrupted") {
+      console.error("本地数据加载失败", parsed.error);
+      return { status: "corrupted", raw: raw, error: parsed.error };
+    }
+    try {
+      var saved = parsed.data;
       if (!Array.isArray(saved.opportunities)) {
         opportunitySeq = defaultState.opportunities.length + 1;
-        return structuredClone(defaultState);
+        return { status: "ok", state: structuredClone(defaultState) };
       }
+      saved.serverName = typeof saved.serverName === "string"
+        ? saved.serverName
+        : defaultState.serverName;
+      saved.feeRate = Number.isFinite(saved.feeRate)
+        ? saved.feeRate
+        : defaultState.feeRate;
+      saved.feeCap = Number.isFinite(saved.feeCap)
+        ? saved.feeCap
+        : defaultState.feeCap;
       var opportunityIds = saved.opportunities
         .map(function (item) { return Number(item.id); })
         .filter(Number.isFinite);
@@ -376,14 +460,15 @@
         savedEnhanceStonePrice >= 0
           ? savedEnhanceStonePrice
           : null;
-      return saved;
+      return { status: "ok", state: saved };
     } catch (error) {
       console.error("本地数据加载失败", error);
-      return null;
+      return { status: "corrupted", raw: raw, error: error };
     }
   }
 
   function saveState() {
+    if (storageLocked) return;
     localStorage.setItem(storageKey, JSON.stringify(state));
   }
 
@@ -602,7 +687,7 @@
 
   function numberFromInput(input, fallback) {
     var value = Number(normalizeDecimalText(input.value));
-    return Number.isFinite(value) ? value : fallback;
+    return Number.isFinite(value) && value >= 0 ? value : fallback;
   }
 
   function optionalNumberFromInput(input, fallback) {
@@ -1126,7 +1211,26 @@
       var emptyCell = document.createElement("td");
       emptyCell.colSpan = 11;
       emptyCell.className = "pet-equipment-time-empty";
-      emptyCell.textContent = "当前范围内还没有炼妖记录。";
+      var totalCount = state.fusionDeliveryRecords.length;
+      if (state.fusionStatsRange !== "all" && totalCount > 0) {
+        emptyCell.append(
+          document.createTextNode(
+            "当前范围内还没有炼妖记录（共有 " + totalCount + " 条历史记录被范围筛选隐藏）。",
+          ),
+        );
+        var showAllButton = document.createElement("button");
+        showAllButton.type = "button";
+        showAllButton.className = "storage-inline-action";
+        showAllButton.textContent = "查看全部";
+        showAllButton.addEventListener("click", function () {
+          state.fusionStatsRange = "all";
+          saveState();
+          renderFusionDeliveryTimes();
+        });
+        emptyCell.append(" ", showAllButton);
+      } else {
+        emptyCell.textContent = "当前范围内还没有炼妖记录。";
+      }
       emptyRow.append(emptyCell);
       tbody.append(emptyRow);
       return;
@@ -3251,16 +3355,29 @@
     }
   });
 
-  bindClick("export-data", function () {
-    var blob = new Blob([JSON.stringify(state)], { type: "application/json" });
-    var link = document.createElement("a");
-    link.href = URL.createObjectURL(blob);
-    link.download = "xyq-backup-" + localDateString() + ".json";
-    link.click();
-    URL.revokeObjectURL(link.href);
-  });
+  function exportRawCorruptedData(rawContent) {
+    var raw;
+    try {
+      raw = typeof rawContent === "string"
+        ? rawContent
+        : localStorage.getItem(storageKey);
+    } catch (error) {
+      console.error("读取原始本地数据失败", error);
+      alert("无法读取浏览器本地存储：" + error.message);
+      return;
+    }
+    if (raw === null || raw === undefined) {
+      alert("浏览器里没有可导出的原始本地数据。");
+      return;
+    }
+    downloadTextFile(
+      raw,
+      "xyq-raw-corrupted-" + localDateString() + ".json",
+      "application/json",
+    );
+  }
 
-  bindClick("import-data", function () {
+  function openImportDialog() {
     var input = document.createElement("input");
     input.type = "file";
     input.accept = "application/json,.json";
@@ -3273,7 +3390,15 @@
           var imported = JSON.parse(reader.result);
           var normalizedImport = XYQDataBackup.validateBackup(imported);
           if (!confirm("导入会覆盖当前所有填写的数据，继续吗？")) return;
+          if (storageLocked && !backupCorruptedRaw()) {
+            alert(
+              "无法先把损坏的原始数据写入 " + corruptedBackupKey +
+              "，请先导出原始数据后再导入。",
+            );
+            return;
+          }
           localStorage.setItem(storageKey, JSON.stringify(normalizedImport));
+          storageLocked = false;
           location.reload();
         } catch (error) {
           alert(error.message);
@@ -3282,13 +3407,121 @@
       reader.readAsText(file);
     });
     input.click();
+  }
+
+  function renderStorageBanner() {
+    var existing = document.getElementById("storage-status-banner");
+    if (existing) existing.remove();
+    if (!storageBannerInfo) return;
+    var main = document.querySelector("main");
+    if (!main) return;
+
+    var banner = document.createElement("section");
+    banner.id = "storage-status-banner";
+    banner.className = "storage-status-banner " +
+      (storageBannerInfo.kind === "error"
+        ? "storage-status-banner-error"
+        : "storage-status-banner-info");
+    banner.setAttribute("role", storageBannerInfo.kind === "error" ? "alert" : "status");
+
+    var message = document.createElement("p");
+    var actions = document.createElement("div");
+    actions.className = "storage-status-actions";
+
+    if (storageBannerInfo.kind === "error") {
+      message.textContent =
+        "本地数据加载失败（" + storageBannerInfo.reason +
+        "）。已保留原始数据并进入只读保护模式，当前页面修改不会覆盖原数据。";
+
+      var exportRawButton = document.createElement("button");
+      exportRawButton.type = "button";
+      exportRawButton.id = "export-raw-storage";
+      exportRawButton.className = "primary";
+      exportRawButton.textContent = "导出原始数据";
+      exportRawButton.addEventListener("click", function () {
+        exportRawCorruptedData(storageBannerInfo && storageBannerInfo.raw);
+      });
+
+      var importButton = document.createElement("button");
+      importButton.type = "button";
+      importButton.textContent = "导入恢复";
+      importButton.addEventListener("click", openImportDialog);
+
+      var resetButton = document.createElement("button");
+      resetButton.type = "button";
+      resetButton.className = "danger";
+      resetButton.textContent = "备份并恢复默认";
+      resetButton.addEventListener("click", function () {
+        resetToDefaultState(
+          "会先把原始数据备份到 " + corruptedBackupKey + "，再清空并恢复默认数据，继续吗？",
+          true,
+        );
+      });
+
+      actions.append(exportRawButton, importButton, resetButton);
+    } else {
+      message.textContent = storageBannerInfo.message;
+
+      var importInfoButton = document.createElement("button");
+      importInfoButton.type = "button";
+      importInfoButton.textContent = "导入恢复";
+      importInfoButton.addEventListener("click", openImportDialog);
+
+      var dismissButton = document.createElement("button");
+      dismissButton.type = "button";
+      dismissButton.textContent = "知道了";
+      dismissButton.addEventListener("click", function () {
+        storageBannerInfo = null;
+        banner.remove();
+      });
+
+      actions.append(importInfoButton, dismissButton);
+    }
+
+    banner.append(message, actions);
+    main.prepend(banner);
+  }
+
+  bindClick("export-data", function () {
+    if (storageLocked) {
+      exportRawCorruptedData();
+      return;
+    }
+    downloadTextFile(
+      JSON.stringify(state),
+      "xyq-backup-" + localDateString() + ".json",
+      "application/json",
+    );
   });
 
+  bindClick("import-data", openImportDialog);
+
   bindClick("reset-data", function () {
-    if (!confirm("恢复默认会清空当前填写的行情，继续吗？")) return;
-    state = structuredClone(defaultState);
-    opportunitySeq = defaultState.opportunities.length + 1;
-    saveState();
+    resetToDefaultState("恢复默认会清空当前填写的行情，继续吗？", false);
+  });
+
+  function resetToDefaultState(confirmMessage, requireCorruptedBackup) {
+    if (!confirm(confirmMessage)) return;
+    if ((storageLocked || requireCorruptedBackup) && !backupCorruptedRaw()) {
+      alert("无法先把原始数据写入 " + corruptedBackupKey + "，已取消恢复默认。请先导出原始数据。");
+      return;
+    }
+    var nextState = structuredClone(defaultState);
+    nextState.floorRecords = XYQFloorMarket.migrateFloorRecordSaleTimes(
+      nextState.floorRecords,
+    );
+    try {
+      localStorage.setItem(storageKey, JSON.stringify(nextState));
+    } catch (error) {
+      console.error("写入默认本地数据失败", error);
+      alert("恢复默认写入失败（" + error.message + "），已保留当前状态。");
+      return;
+    }
+    storageLocked = false;
+    storageBannerInfo = null;
+    state = nextState;
+    opportunitySeq = state.opportunities.length + 1;
+    renderStorageBanner();
     bindMarketInputs();
     renderMaterialPriceInputs();
     renderGoldPriceHistory();
@@ -3306,7 +3539,9 @@
     renderOpportunityPicker();
     renderOpportunities();
     updateResults();
-  });
+  }
+
+  renderStorageBanner();
 
   bindMarketInputs();
   renderGoldPriceHistory();
